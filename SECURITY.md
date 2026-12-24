@@ -11,6 +11,12 @@ Never commit or publish:
 
 Portable exports omit session cookies, H@H credentials, local paths, proxy and host overrides, custom DoH URLs, download records and reading progress. Other preferences may still be personal. Review them before sharing.
 
+Redact proxy addresses, credentials, private IPs, local paths and gallery links before sharing diagnostic screenshots.
+
+## Splitting galleries
+
+**Keep original** is on by default. The app remembers your choice. If you turn it off, the app permanently deletes the original after verifying the copies. Back up images separately before splitting. Settings exports contain no images.
+
 ## Restoring backups
 
 Version 2 uses `contains_sensitive_data` to select the import behavior.
@@ -22,6 +28,7 @@ Version 2 uses `contains_sensitive_data` to select the import behavior.
 Pause all downloads before a full restore. Review the number of records to be replaced before confirming. The database updates run in one transaction. Folder links are rebuilt only for existing directories matching the configured download layout.
 
 The optional full export is plaintext JSON. Windows DPAPI protects session cookies in the application's settings file. It does not protect exported JSON. If cookie encryption fails, saving returns an error instead of writing plaintext cookies.
+
 ## Building releases
 
 Use:
