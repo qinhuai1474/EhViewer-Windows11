@@ -176,34 +176,19 @@ pub fn token_for_index(items: &[PreviewItem], index: u32) -> Option<String> {
         .and_then(|p| url::page_token_from(&p.page_url))
 }
 
-/// Resolves the per-page `/s/` token for `index` from the preview sets that
-/// cover it, falling back to preview page 0 to infer the thumbnails-per-preview
-/// count when the default (20) assumption misses.
+/// Infer preview capacity from the first group, never from a partial last group.
 pub async fn resolve_online_token(
     site: u8,
     gid: u64,
     token: &str,
     index: u32,
 ) -> EhResult<String> {
-    const DEFAULT_PER_PAGE: u32 = 20;
-    let items = get_preview_set(site, gid, token, preview_page_of(index, DEFAULT_PER_PAGE)).await?;
-    if let Some(t) = token_for_index(&items, index) {
-        return Ok(t);
-    }
     let first = get_preview_set(site, gid, token, 0).await?;
-    if let Some(t) = token_for_index(&first, index) {
-        return Ok(t);
-    }
-    let per_page = if first.is_empty() {
-        DEFAULT_PER_PAGE
-    } else {
-        first.len() as u32
-    };
-    if per_page != DEFAULT_PER_PAGE {
-        let items = get_preview_set(site, gid, token, preview_page_of(index, per_page)).await?;
-        if let Some(t) = token_for_index(&items, index) {
-            return Ok(t);
-        }
+    if let Some(t) = token_for_index(&first, index) { return Ok(t); }
+    let page = preview_page_of(index, first.len() as u32);
+    if page > 0 {
+        let items = get_preview_set(site, gid, token, page).await?;
+        if let Some(t) = token_for_index(&items, index) { return Ok(t); }
     }
     Err(EhError::Parse(format!("无法解析第 {index} 页的 p_token")))
 }

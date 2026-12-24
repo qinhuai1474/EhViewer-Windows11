@@ -517,6 +517,7 @@ mod tests {
         F: std::future::Future,
     {
         let _guard: MutexGuard<'_, ()> = PROXY_LOCK.lock().unwrap();
+        let _dns = dns::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         f.await
     }
 

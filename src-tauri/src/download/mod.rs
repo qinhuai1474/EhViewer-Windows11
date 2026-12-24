@@ -121,11 +121,24 @@ impl DownloadManager {
             dir: String::new(),
             url,
         };
-        self.db.upsert_download(&rec).map_err(|e| e.to_string())?;
+        self.enqueue(gid, Some(rec)).await
+    }
+
+    pub async fn resume_download(&self, gid: u64) -> Result<(), String> {
+        self.enqueue(gid, None).await
+    }
+
+    async fn enqueue(&self, gid: u64, new: Option<DownloadRecord>) -> Result<(), String> {
         {
             let mut st = self.state.lock().await;
             if st.running == Some(gid) || st.queue.contains(&gid) {
                 return Ok(());
+            }
+            if self.db.get_download(gid).map_err(|e| e.to_string())?.is_none() {
+                let rec = new.ok_or("下载记录不存在")?;
+                self.db.upsert_download(&rec).map_err(|e| e.to_string())?;
+            } else {
+                self.db.resume_download(gid).map_err(|e| e.to_string())?;
             }
             st.queue.push_back(gid);
         }
@@ -134,10 +147,25 @@ impl DownloadManager {
         Ok(())
     }
 
+    pub fn while_idle<T>(&self, action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let mut state = self.state.try_lock().map_err(|_| "下载队列忙，请稍后重试")?;
+        if state.running.is_some() || !state.queue.is_empty() || !state.pending_moves.is_empty() {
+            return Err("请先暂停全部下载，等待任务停止后再恢复完整备份".into());
+        }
+        let result = action()?;
+        state.retries.clear();
+        Ok(result)
+    }
+
     /// Pauses (cancels) or un-queues a download; the record keeps its progress.
     pub async fn stop_download(&self, gid: u64) -> Result<(), String> {
         {
             let mut st = self.state.lock().await;
+            if let Some(rec) = self.db.get_download(gid).map_err(|e| e.to_string())? {
+                if rec.state == DownloadState::Finish.as_i32() { return Ok(()); }
+                self.db.set_download_state(gid, DownloadState::Paused.as_i32()).map_err(|e| e.to_string())?;
+            }
+            st.retries.remove(&gid);
             if st.running == Some(gid) {
                 if let Some(c) = st.cancels.get(&gid) {
                     c.store(true, Ordering::Relaxed);
@@ -435,22 +463,17 @@ impl DownloadManager {
     async fn run_loop(&self) {
         loop {
             self.notify.notified().await;
+            let cancel = Arc::new(AtomicBool::new(false));
             let gid = {
                 let mut st = self.state.lock().await;
                 if st.running.is_some() {
                     continue;
                 }
-                match st.queue.pop_front() {
-                    Some(g) => g,
-                    None => continue,
-                }
-            };
-            let cancel = Arc::new(AtomicBool::new(false));
-            {
-                let mut st = self.state.lock().await;
+                let Some(gid) = st.queue.pop_front() else { continue };
                 st.cancels.insert(gid, cancel.clone());
                 st.running = Some(gid);
-            }
+                gid
+            };
             let outcome = self.run_gallery(gid, cancel).await;
             {
                 let mut st = self.state.lock().await;
@@ -558,7 +581,7 @@ impl DownloadManager {
             QueenResult::Cancelled { complete } => {
                 let _ = self.db.set_download_progress(gid, complete);
                 // Paused: keep progress, resumable via start_download.
-                let _ = self.db.set_download_state(gid, DownloadState::Wait.as_i32());
+                let _ = self.db.set_download_state(gid, DownloadState::Paused.as_i32());
                 GalleryOutcome::Cancelled
             }
             QueenResult::Failed { complete, .. } => {
@@ -567,10 +590,12 @@ impl DownloadManager {
                 GalleryOutcome::Failed
             }
         };
-        let _ = self.handle.emit(
-            EV_DOWNLOAD_PROGRESS,
-            serde_json::json!({ "gid": gid, "complete": total, "total": total }),
-        );
+        if outcome == GalleryOutcome::Done {
+            let _ = self.handle.emit(
+                EV_DOWNLOAD_PROGRESS,
+                serde_json::json!({ "gid": gid, "complete": total, "total": total }),
+            );
+        }
         self.emit_changed();
         outcome
     }
@@ -599,8 +624,11 @@ impl DownloadManager {
             };
             let _ = self.db.set_download_progress(rec.gid, complete);
             if complete < rec.total {
-                let _ = self.db.set_download_state(rec.gid, DownloadState::Wait.as_i32());
                 let mut q = self.state.lock().await;
+                if !matches!(self.db.get_download(rec.gid), Ok(Some(r)) if r.state == rec.state) {
+                    continue;
+                }
+                let _ = self.db.set_download_state(rec.gid, DownloadState::Wait.as_i32());
                 if !q.queue.contains(&rec.gid) && q.running != Some(rec.gid) {
                     q.queue.push_back(rec.gid);
                     any = true;
@@ -668,13 +696,15 @@ impl DownloadManager {
     }
 
     fn download_root(&self) -> PathBuf {
-        let guard = self.settings.lock().unwrap();
-        if let Some(d) = &guard.download_dir {
+        Self::root_for(&self.settings.lock().unwrap())
+    }
+
+    pub(crate) fn root_for(settings: &Settings) -> PathBuf {
+        if let Some(d) = &settings.download_dir {
             if !d.is_empty() {
                 return PathBuf::from(d);
             }
         }
-        drop(guard);
         if let Some(profile) = std::env::var_os("USERPROFILE") {
             PathBuf::from(profile).join("Pictures").join("EhViewer")
         } else {
@@ -721,6 +751,9 @@ impl DownloadManager {
     async fn maybe_requeue(&self, gid: u64) -> bool {
         let mut st = self.state.lock().await;
         let max = self.max_retries();
+        if !matches!(self.db.get_download(gid), Ok(Some(r)) if r.state == DownloadState::Failed.as_i32()) {
+            return false;
+        }
         let n = st.retries.entry(gid).or_insert(0);
         *n += 1;
         if may_retry(*n, max) {

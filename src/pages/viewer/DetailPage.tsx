@@ -1,3 +1,5 @@
+import { useSite } from "../../lib/Site";
+import { galleryUrl } from "../../lib/session";
 import { useEffect, useState } from "react";
 import type { GalleryItem } from "../../types";
 import { downloadStart, getGalleryDetail } from "../../lib/api";
@@ -12,6 +14,7 @@ interface Props {
 }
 
 export function DetailPage({ item, onBack, onPreviews, onRead }: Props) {
+  const site = useSite();
   const [detail, setDetail] = useState<import("../../lib/types").GalleryDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showJpn, setShowJpn] = useState(false);
@@ -20,13 +23,13 @@ export function DetailPage({ item, onBack, onPreviews, onRead }: Props) {
   useEffect(() => {
     let alive = true;
     setDlMsg(null);
-    getGalleryDetail(0, item.gid, item.token)
+    getGalleryDetail(site, item.gid, item.token)
       .then((d) => alive && setDetail(d))
       .catch((e) => alive && setError(String(e)));
     return () => {
       alive = false;
     };
-  }, [item.gid]);
+  }, [site, item.gid]);
 
   const d = detail;
   const title = showJpn && d?.titleJpn ? d.titleJpn : (d?.title ?? item.title);
@@ -49,7 +52,7 @@ export function DetailPage({ item, onBack, onPreviews, onRead }: Props) {
     if (!d) return;
     setDlMsg(null);
     // GalleryItem has no `url`; use the canonical detail URL (metadata only).
-    const galleryUrl = `https://e-hentai.org/g/${item.gid}/${item.token}/`;
+    const canonical = galleryUrl(site, item.gid, item.token);
     downloadStart(
       item.gid,
       item.token,
@@ -59,7 +62,7 @@ export function DetailPage({ item, onBack, onPreviews, onRead }: Props) {
       languageFrom,
       groupFrom,
       d.pages,
-      galleryUrl,
+      canonical,
       d.thumb || "",
     )
       .then(() => setDlMsg("已加入下载队列"))

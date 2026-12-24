@@ -584,11 +584,14 @@ fn skip_name(buf: &[u8], start: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn builtin_priority() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_use_builtin(true);
         set_doh_url(None);
         // e-hentai.org and ehgt.org must resolve from the bundled table (offline).
@@ -601,6 +604,7 @@ mod tests {
 
     #[test]
     fn bundled_ips_are_valid_sockets() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (host, ips) in BUILTIN {
             for s in ips.iter() {
                 let ip: IpAddr = s.parse().expect("bundled raw IP parses");
@@ -611,6 +615,7 @@ mod tests {
 
     #[test]
     fn dns_wire_roundtrip_query() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let q = build_dns_query(0x1234, "e-hentai.org", 1);
         assert_eq!(&q[..2], &[0x12, 0x34]);
         assert!(q.contains(&b'e'));
@@ -619,6 +624,7 @@ mod tests {
     }
     #[tokio::test]
     async fn fast_path_uses_builtin_when_offline() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_use_builtin(true);
         set_allow_network_resolve(false);
         let v = resolve("e-hentai.org").await;
@@ -627,6 +633,7 @@ mod tests {
 
     #[test]
     fn should_pin_defaults_to_builtin() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_use_builtin(true);
         set_allow_network_resolve(false);
         assert!(should_pin(), "EH hosts are always pinned (full OS-DNS bypass)");
@@ -637,6 +644,7 @@ mod tests {
 
     #[test]
     fn builtin_merges_refresh_overrides() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_use_builtin(true);
         let const_ip: IpAddr = "104.20.18.168".parse().unwrap();
         let fresh_ip: IpAddr = "1.2.3.4".parse().unwrap();
@@ -656,6 +664,7 @@ mod tests {
 
     #[test]
     fn bypass_merge_has_no_system_candidates() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // The client resolve path passes an empty system set: only bundled + DoH
         // candidates may appear, so poisoned system IPs can never be used.
         let b: IpAddr = "104.20.18.168".parse().unwrap();
@@ -668,6 +677,7 @@ mod tests {
 
     #[test]
     fn clean_candidates_drops_poisoned_doh_ips() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let good: IpAddr = "104.20.18.168".parse().unwrap();
         let fb: IpAddr = "31.13.95.34".parse().unwrap();
         let private: IpAddr = "10.0.0.1".parse().unwrap();
@@ -678,6 +688,7 @@ mod tests {
 
     #[test]
     fn custom_hosts_parse_and_take_priority() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_use_builtin(true);
         let map = parse_hosts_text(
             "# comment line\ne-hentai.org 1.2.3.4,5.6.7.8\nehgt.org 9.9.9.9\n   \n",
@@ -702,6 +713,7 @@ mod tests {
 
     #[test]
     fn is_poisoned_detects_honeypots_and_private() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let fb: IpAddr = "31.13.112.4".parse().unwrap();
         assert!(is_poisoned(&fb));
         let priv_: IpAddr = "10.0.0.1".parse().unwrap();
@@ -714,6 +726,7 @@ mod tests {
 
     #[test]
     fn order_and_filter_prefers_builtin_and_drops_poisoned_system() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let b1: IpAddr = "104.20.18.168".parse().unwrap();
         let b2: IpAddr = "104.20.19.168".parse().unwrap();
         let doh_real: IpAddr = "199.16.156.38".parse().unwrap();
@@ -738,6 +751,7 @@ mod tests {
     }
     #[test]
     fn dedup_keeps_unique() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let a = "104.20.18.168".parse::<IpAddr>().unwrap();
         let b = "104.20.19.168".parse::<IpAddr>().unwrap();
         let mut v = vec![a, a, b];

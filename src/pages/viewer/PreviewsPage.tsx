@@ -1,3 +1,4 @@
+import { useSite } from "../../lib/Site";
 import { useCallback, useEffect, useState } from "react";
 import type { GalleryItem } from "../../types";
 import type { PreviewItem } from "../../lib/types";
@@ -5,7 +6,7 @@ import { getPreviewSet } from "../../lib/api";
 import { RemoteThumb } from "../../components/RemoteThumb";
 import "./viewer.css";
 
-const PER_PAGE = 20;
+
 
 interface Props {
   item: GalleryItem;
@@ -14,19 +15,23 @@ interface Props {
 }
 
 export function PreviewsPage({ item, onBack, onRead }: Props) {
+  const site = useSite();
   const [pv, setPv] = useState<PreviewItem[]>([]);
   const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const totalPreviewPages = Math.max(1, Math.ceil(item.pages / PER_PAGE));
+  const [perPage, setPerPage] = useState(0);
+  const totalPreviewPages = perPage ? Math.max(1, Math.ceil(item.pages / perPage)) : 1;
 
   const load = useCallback(
     async (p: number) => {
       setLoading(true);
       setError(null);
       try {
-        const list = await getPreviewSet(0, item.gid, item.token, p);
+        const list = await getPreviewSet(site, item.gid, item.token, p);
+        if (!list.length) throw new Error("预览列表为空");
+        if (p === 0) setPerPage(list.length);
         setPv(list);
         setPage(p);
       } catch (e) {
@@ -35,7 +40,7 @@ export function PreviewsPage({ item, onBack, onRead }: Props) {
         setLoading(false);
       }
     },
-    [item.gid, item.token],
+    [site, item.gid, item.token],
   );
 
   useEffect(() => {
@@ -77,13 +82,13 @@ export function PreviewsPage({ item, onBack, onRead }: Props) {
 
       <div className="pagination">
         <div className="pagination-buttons">
-          <button disabled={page <= 0} onClick={() => load(0)}>«</button>
-          <button disabled={page <= 0} onClick={() => load(page - 1)}>‹</button>
+          <button disabled={loading || page <= 0} onClick={() => load(0)}>«</button>
+          <button disabled={loading || page <= 0} onClick={() => load(page - 1)}>‹</button>
           <span className="pagination-pos">{page + 1} / {totalPreviewPages}</span>
-          <button disabled={page >= totalPreviewPages - 1} onClick={() => load(page + 1)}>›</button>
-          <button disabled={page >= totalPreviewPages - 1} onClick={() => load(totalPreviewPages - 1)}>»</button>
+          <button disabled={loading || page >= totalPreviewPages - 1} onClick={() => load(page + 1)}>›</button>
+          <button disabled={loading || page >= totalPreviewPages - 1} onClick={() => load(totalPreviewPages - 1)}>»</button>
         </div>
-        <button className="primary" onClick={() => onRead(page * PER_PAGE)}>从此页开始阅读</button>
+        <button className="primary" disabled={loading || !pv.length} onClick={() => onRead(pv[0].index)}>从此页开始阅读</button>
       </div>
     </section>
   );

@@ -50,7 +50,7 @@ export interface PreviewItem {
   clipHeight?: number;
 }
 
-export type DownloadState = "none" | "wait" | "downloading" | "finished" | "failed";
+export type DownloadState = "none" | "paused" | "wait" | "downloading" | "finished" | "failed";
 
 export interface DownloadItem {
   gid: number;

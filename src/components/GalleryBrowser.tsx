@@ -1,3 +1,5 @@
+import { useSite } from "../lib/Site";
+import { browserKey } from "../lib/session";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { GalleryItem, GalleryListResult } from "../types";
 import { AS_SNAME, AS_STAGS, MODE_NORMAL, MODE_WHATS_HOT } from "../types";
@@ -41,7 +43,7 @@ interface SavedState {
   data: GalleryListResult | null;
   scrollTop: number;
 }
-const SAVED: Partial<Record<"search" | "popular", SavedState>> = {};
+const SAVED: Partial<Record<string, SavedState>> = {};
 
 function loadHistory(): string[] {
   try {
@@ -70,7 +72,8 @@ function setContentY(y: number) {
 }
 
 export function GalleryBrowser({ showSearch, onOpen }: Props) {
-  const cacheKey = showSearch ? "search" : "popular";
+  const site = useSite();
+  const cacheKey = browserKey(site, showSearch);
   const saved = SAVED[cacheKey];
   // True while the browser is in "restored on remount" mode: the reactive load
   // effect must NOT re-pull page 0 (that would wipe the restored results and
@@ -116,7 +119,7 @@ export function GalleryBrowser({ showSearch, onOpen }: Props) {
       try {
         const params = {
           mode: showSearch ? MODE_NORMAL : MODE_WHATS_HOT,
-          site: 0,
+          site,
           keyword: (kwOverride ?? keyword).trim() || null,
           category: categoryMask(),
           page: targetPage,
@@ -135,7 +138,7 @@ export function GalleryBrowser({ showSearch, onOpen }: Props) {
         setLoading(false);
       }
     },
-    [showSearch, keyword, categoryMask, advanceFlags, minRating, pageFrom, pageTo],
+    [site, showSearch, keyword, categoryMask, advanceFlags, minRating, pageFrom, pageTo],
   );
 
   // Follow a server-provided cursor href (current E-Hentai ?next=/?prev= scheme),

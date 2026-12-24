@@ -96,49 +96,41 @@ fn get_gallery_list_returns_json() {
     );
 }
 
-/// Serves a sequence of responses on a single keep-alive connection, so a retry
-/// (same pooled socket) observes the next response.
+/// Retries rebuild the client and open a fresh connection.
 fn serve_seq(responses: Vec<(u16, &'static str)>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().unwrap();
     let url = format!("http://{addr}/list");
     thread::spawn(move || {
-        for stream in listener.incoming() {
-            match stream {
-                Ok(mut s) => {
-                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-                    for (status, body) in responses {
-                        let mut buf = [0u8; 4096];
-                        let mut got = 0;
-                        while got < buf.len() {
-                            match s.read(&mut buf[got..]) {
-                                Ok(0) => break,
-                                Ok(k) => {
-                                    got += k;
-                                    if buf[..got].windows(4).any(|w| w == b"\r\n\r\n") {
-                                        break;
-                                    }
-                                }
-                                Err(_) => break,
-                            }
+        for (status, body) in responses {
+            let (mut s, _) = listener.accept().expect("mock accept");
+            s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut buf = [0u8; 4096];
+            let mut got = 0;
+            while got < buf.len() {
+                match s.read(&mut buf[got..]) {
+                    Ok(0) => break,
+                    Ok(k) => {
+                        got += k;
+                        if buf[..got].windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
                         }
-                        let reason = if status == 509 {
-                            "Bandwidth Limit Exceeded"
-                        } else {
-                            "OK"
-                        };
-                        let _ = s.write_all(
-                            format!(
-                                "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
-                                body.len()
-                            )
-                            .as_bytes(),
-                        );
                     }
-                    break;
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
+            let reason = if status == 509 {
+                "Bandwidth Limit Exceeded"
+            } else {
+                "OK"
+            };
+            let _ = s.write_all(
+                format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
         }
     });
     url

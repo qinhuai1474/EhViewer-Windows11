@@ -376,7 +376,11 @@ pub fn parse_preview_set(body: &str) -> EhResult<Vec<PreviewItem>> {
                     .unwrap_or_default();
                 let style = RE_STYLE.with(|st| st.captures(&attrs).map(|c| c[1].to_string()));
                 let Some(style) = style else { continue };
-                push_item(&mut set, order as u32, page_url, style);
+                let index = page_url.split(['?', '#']).next().unwrap_or_default()
+                    .trim_end_matches('/').rsplit_once('-')
+                    .and_then(|(_, n)| n.parse::<u32>().ok())
+                    .and_then(|n| n.checked_sub(1)).unwrap_or(order as u32);
+                push_item(&mut set, index, page_url, style);
             }
         });
     }
@@ -452,6 +456,12 @@ var apiuid = 99; var apikey = "ff00ee";
         assert_eq!(d.comments.len(), 1);
         assert_eq!(d.comments[0].comment, "Great gallery");
         assert!(d.thumb.as_deref().unwrap_or("").contains("ehgt.org"));
+    }
+
+    #[test]
+    fn later_preview_uses_global_index() {
+        let html = r#"<a href="/s/1234567890/42-41"><div style="width:250px;height:350px;background:url(https://ehgt.org/a.jpg)"></div></a>"#;
+        assert_eq!(parse_preview_set(html).unwrap()[0].index, 40);
     }
 
     #[test]

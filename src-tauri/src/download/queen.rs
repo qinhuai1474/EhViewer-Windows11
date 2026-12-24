@@ -45,6 +45,7 @@ pub struct NetworkImageFetcher {
     gid: u64,
     token: String,
     always_original: bool,
+    preview_lock: tokio::sync::Mutex<()>,
     ptok: RwLock<std::collections::HashMap<u32, String>>,
     per_page: std::sync::atomic::AtomicU32,
 }
@@ -56,6 +57,7 @@ impl NetworkImageFetcher {
             gid,
             token,
             always_original,
+            preview_lock: tokio::sync::Mutex::new(()),
             ptok: RwLock::new(std::collections::HashMap::new()),
             per_page: std::sync::atomic::AtomicU32::new(0),
         }
@@ -69,6 +71,16 @@ impl NetworkImageFetcher {
                     return Ok(tok.clone());
                 }
             }
+        }
+        // Coalesce cache misses without serializing image transfers.
+        let _guard = self.preview_lock.lock().await;
+        if self.per_page.load(Ordering::Relaxed) == 0 {
+            let first = engine::get_preview_set(self.site, self.gid, &self.token, 0).await?;
+            if first.is_empty() { return Err(EhError::Parse("预览列表为空".into())); }
+            self.record_items(first);
+        }
+        if let Some(token) = self.ptok.read().unwrap().get(&index).cloned() {
+            return Ok(token);
         }
         let per_page = self.known_per_page();
         let preview_page = index / per_page;

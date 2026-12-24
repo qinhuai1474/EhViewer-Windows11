@@ -3,7 +3,7 @@ import {
   cookieSave,
   cookieVerify,
   exportData,
-  importData,
+  importData, previewImport, type ImportPreview,
   importTagTranslation,
   networkDiag,
   settingsGet,
@@ -56,6 +56,8 @@ export function SettingsPage() {
   const [passHash, setPassHash] = useState("");
   const [igneous, setIgneous] = useState("");
   const [verifyMsg, setVerifyMsg] = useState<string | null>(null);
+  const [pendingImport, setPendingImport] = useState<{ text: string; info: ImportPreview } | null>(null);
+  const [importBusy, setImportBusy] = useState(false);
   const [importResult, setImportResult] = useState<string | null>(null);
   const [tagPath, setTagPath] = useState("");
   const [tagMsg, setTagMsg] = useState<string | null>(null);
@@ -228,15 +230,32 @@ export function SettingsPage() {
 
   const onImportFile = async (file: File | null) => {
     if (!file) return;
+    setImportBusy(true);
+    setPendingImport(null);
+    setImportResult(null);
+    setErr(null);
     try {
       const text = await file.text();
-      const r = await importData(text);
+      const info = await previewImport(text);
+      setPendingImport({ text, info });
+    } catch (e) {
+      setImportResult(e instanceof SyntaxError ? "无法解析备份文件" : String(e));
+    } finally { setImportBusy(false); }
+  };
+
+  const confirmImport = async () => {
+    if (!pendingImport || importBusy) return;
+    setImportBusy(true);
+    const { text, info } = pendingImport;
+    setPendingImport(null);
+    try {
+      const r = await importData(text, info.full ? info.existing : undefined);
       setImportResult(`导入完成：下载 ${r.importedDownloads} 项，阅读记录 ${r.importedProgress} 项`);
       setErr(null);
       settingsGet().then((s) => setSettings(s)).catch((e) => setErr(String(e)));
     } catch (e) {
-      setErr(String(e));
-    }
+      setImportResult(String(e));
+    } finally { setImportBusy(false); }
   };
 
   if (!settings) {
@@ -376,9 +395,20 @@ export function SettingsPage() {
           <button onClick={doExport}>导出数据</button>
           <label className="st-file">
             导入数据
-            <input type="file" accept=".json,application/json" onChange={(e) => onImportFile(e.target.files?.[0] ?? null)} />
+            <input type="file" accept=".json,application/json" disabled={importBusy} onChange={(e) => { void onImportFile(e.target.files?.[0] ?? null); e.target.value = ""; }} />
           </label>
         </div>
+        {pendingImport && (
+          <div role="alert">
+            <p>{pendingImport.info.full
+              ? `将用备份中的 ${pendingImport.info.downloads} 条下载记录替换现有 ${pendingImport.info.existing} 条记录，并恢复登录信息、设置及 ${pendingImport.info.progress} 条阅读进度。图片文件不会随备份恢复。请仅导入可信备份。`
+              : "将更新偏好设置，保留登录信息、本地路径、下载队列和阅读记录。"}</p>
+            <div className="st-actions">
+              <button onClick={confirmImport}>{pendingImport.info.full ? "确认替换并导入" : "确认导入"}</button>
+              <button onClick={() => setPendingImport(null)}>取消</button>
+            </div>
+          </div>
+        )}
         {importResult && <p className="st-hint">{importResult}</p>}
       </Section>
 

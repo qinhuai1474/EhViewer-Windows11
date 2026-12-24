@@ -150,7 +150,14 @@ impl Settings {
             return Ok(Self::default());
         }
         let raw = std::fs::read_to_string(path)?;
-        let mut settings: Settings = serde_json::from_str(&raw).unwrap_or_default();
+        let mut settings: Settings = match serde_json::from_str(&raw) {
+            Ok(settings) => settings,
+            Err(error) => {
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+                std::fs::rename(path, path.with_extension(format!("invalid-{stamp}")))?;
+                return Err(error.into());
+            }
+        };
         let plaintext_cookies = settings.session_cookies.iter().any(|c| {
             !c.value.is_empty() && !c.value.starts_with(DPAPI_PREFIX)
         });
@@ -191,7 +198,17 @@ impl Settings {
         clone.encrypt_cookies()?;
         // Never leave encrypted bytes if a cookie is absent or already handled.
         let raw = serde_json::to_string_pretty(&clone)?;
-        std::fs::write(path, raw)?;
+        use std::io::Write;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{}-{id}.tmp", std::process::id()));
+        let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        let result = file.write_all(raw.as_bytes()).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(e) = result.and_then(|_| std::fs::rename(&tmp, path)) {
+            let _ = std::fs::remove_file(tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -241,6 +258,19 @@ pub fn decrypt_cookie_value(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_replace_cleans_staging_and_keeps_destination() {
+        let root = std::env::temp_dir().join(format!("ehv-atomic-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let target = root.join("settings.json");
+        std::fs::create_dir(&target).unwrap();
+        assert!(Settings::default().save(&target).is_err());
+        assert!(target.is_dir());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_dir(target).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn close_to_tray_defaults_to_enabled() {

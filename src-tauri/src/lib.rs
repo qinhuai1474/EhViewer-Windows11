@@ -197,7 +197,12 @@ async fn download_start(
         .await
 }
 
-/// Pauses a download, keeping its progress.
+/// Re-queues an existing download without rewriting its metadata.
+#[tauri::command]
+async fn download_resume(app: tauri::AppHandle, gid: u64) -> Result<(), String> {
+    app.state::<Arc<DownloadManager>>().resume_download(gid).await
+}
+
 #[tauri::command]
 async fn download_stop(app: tauri::AppHandle, gid: u64) -> Result<(), String> {
     let m = app.state::<Arc<DownloadManager>>();
@@ -427,77 +432,44 @@ fn import_tag_translation(app: tauri::AppHandle, path: String) -> Result<serde_j
     Ok(serde_json::json!({ "count": count, "path": path }))
 }
 
-/// Imports a bundle produced by `export_data`.
+mod backup;
+
+#[tauri::command]
+fn preview_import(app: tauri::AppHandle, payload: serde_json::Value) -> Result<serde_json::Value, String> {
+    let bundle = backup::Bundle::parse(payload)?;
+    let count = app.state::<AppState>().db.list_downloads().map_err(|_| "无法读取下载队列")?.len();
+    Ok(serde_json::json!({
+        "full": bundle.full, "existing": count,
+        "downloads": bundle.records.len(), "progress": bundle.progress.len()
+    }))
+}
+
 #[tauri::command]
 fn import_data(
-    app: tauri::AppHandle,
-    payload: serde_json::Value,
+    app: tauri::AppHandle, payload: serde_json::Value, confirmed_count: Option<usize>,
 ) -> Result<serde_json::Value, String> {
     let state = app.state::<AppState>();
-    let mut imported_downloads = 0usize;
-    let mut imported_progress = 0usize;
-    let contains_sensitive_data = payload
-        .get("contains_sensitive_data")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-
-    if contains_sensitive_data {
-        if let Some(dls) = payload.get("downloads").and_then(|v| v.as_array()) {
-            let recs = dls
-                .iter()
-                .filter_map(record_from_json)
-                .collect::<Vec<db::DownloadRecord>>();
-            state.db.clear_downloads().map_err(|e| e.to_string())?;
-            for r in &recs {
-                state.db.upsert_download(r).map_err(|e| e.to_string())?;
-            }
-            imported_downloads = recs.len();
-        }
-        if let Some(ps) = payload.get("reading_progress").and_then(|v| v.as_array()) {
-            for p in ps {
-                let gid = p.get("gid").and_then(|v| v.as_u64()).unwrap_or(0);
-                let page = p.get("page").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-                if gid != 0 {
-                    state
-                        .db
-                        .save_reading_progress(gid, page)
-                        .map_err(|e| e.to_string())?;
-                    imported_progress += 1;
-                }
-            }
-        }
-    }
-    if let Some(s) = payload.get("settings") {
-        if let Ok(mut imported) = serde_json::from_value::<settings::Settings>(s.clone()) {
-            imported.apply_migrations();
-            if !contains_sensitive_data {
-                let current = state.settings.lock().unwrap().clone();
-                preserve_local_secrets(&mut imported, &current);
-            }
-            let mut guard = state.settings.lock().unwrap();
-            *guard = imported;
-            guard.save(&state.settings_path).map_err(|e| e.to_string())?;
-            let snap = guard.clone();
-            client::engine::apply_settings(&snap);
-            ehimg::set_cache_max_mb(snap.image_cache_size_mb);
-        client::client::set_max_retries(snap.max_retries);
-        client::thumb::set_resolution(snap.thumb_resolution);
-            apply_tag_settings(&snap);
-        }
-    }
+    let manager = app.state::<Arc<DownloadManager>>();
+    let bundle = backup::Bundle::parse(payload)?;
+    let full = bundle.full;
+    let result = serde_json::json!({
+        "imported_downloads": bundle.records.len(),
+        "imported_progress": bundle.progress.len(),
+    });
+    let apply = || {
+        let mut current = state.settings.lock().unwrap();
+        let snap = bundle.restore(&state.db, &state.settings_path, &current, confirmed_count)?;
+        *current = snap;
+        client::engine::apply_settings(&current);
+        ehimg::set_cache_max_mb(current.image_cache_size_mb);
+        client::client::set_max_retries(current.max_retries);
+        client::thumb::set_resolution(current.thumb_resolution);
+        apply_tag_settings(&current);
+        Ok(())
+    };
+    if full { manager.while_idle(apply)?; } else { apply()?; }
     let _ = app.emit(EV_SETTINGS_CHANGED, ());
-    if state.settings.lock().unwrap().download_archive_completed {
-        let manager = app.state::<Arc<DownloadManager>>().inner().clone();
-        tauri::async_runtime::spawn(async move {
-            if let Err(e) = manager.archive_completed_defaults().await {
-                log::warn!("failed to archive completed downloads after import: {}", e);
-            }
-        });
-    }
-    Ok(serde_json::json!({
-        "imported_downloads": imported_downloads,
-        "imported_progress": imported_progress,
-    }))
+    Ok(result)
 }
 
 /// Maps a settings key + value onto the Settings struct.
@@ -585,6 +557,7 @@ fn state_from_json(v: Option<&serde_json::Value>) -> i32 {
                     "downloading" => 2,
                     "finished" => 3,
                     "failed" => 4,
+                    "paused" => 5,
                     _ => 0,
                 };
             }
@@ -718,6 +691,7 @@ pub fn run() {
             save_reading_progress,
             get_reading_progress,
             download_start,
+            download_resume,
             download_stop,
             download_delete,
             download_relabel,
@@ -728,6 +702,7 @@ pub fn run() {
             cookie_save,
             cookie_verify,
             export_data,
+            preview_import,
             import_data,
             import_tag_translation,
             network_diag

@@ -1,3 +1,5 @@
+import { useSite } from "../lib/Site";
+import { galleryUrl } from "../lib/session";
 import { useState } from "react";
 import type { GalleryItem } from "../types";
 import { downloadDelete, downloadStart } from "../lib/api";
@@ -12,6 +14,7 @@ interface Props {
 }
 
 export function GalleryCard({ item, onClick, queued = false }: Props) {
+  const site = useSite();
   const cat = item.category || "unknown";
   // Quick-download feedback: idle | busy | done | error.
   const [dl, setDl] = useState<"idle" | "busy" | "done" | "error">("idle");
@@ -27,7 +30,7 @@ export function GalleryCard({ item, onClick, queued = false }: Props) {
     // In flight / showing feedback: no-op.
     if (dl !== "idle") return;
     setDl("busy");
-    const canonical = `https://e-hentai.org/g/${item.gid}/${item.token}/`;
+    const canonical = galleryUrl(site, item.gid, item.token);
     downloadStart(item.gid, item.token, item.title, "", item.uploader || "", "", "", item.pages, canonical, item.thumb || "")
       .then(() => {
         setDl("done");

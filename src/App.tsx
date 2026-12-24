@@ -1,3 +1,4 @@
+import { SiteProvider } from "./lib/Site";
 import { useState } from "react";
 import type { ComponentType } from "react";
 import type { PageRoute, GalleryItem } from "./types";
@@ -31,22 +32,17 @@ function App() {
     setOpenItem(null);
   };
 
-  if (openItem) {
-    return (
-      <div className="app">
-        <Sidebar route={route} onNavigate={navigate} />
-        <main className="content">
-          <GalleryView item={openItem} onExit={() => setOpenItem(null)} />
-        </main>
-      </div>
-    );
-  }
-
   return (
     <div className="app">
       <Sidebar route={route} onNavigate={navigate} />
       <main className="content">
-        <Page onOpen={openDetail} />
+        {route === "settings" ? <SettingsPage /> : (
+          <SiteProvider>
+            {openItem
+              ? <GalleryView item={openItem} onExit={() => setOpenItem(null)} />
+              : <Page onOpen={openDetail} />}
+          </SiteProvider>
+        )}
       </main>
     </div>
   );

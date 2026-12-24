@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useSite } from "../../lib/Site";
+import { initialPage, progressQueue, previewTokens } from "../../lib/session";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { GalleryItem } from "../../types";
 import {
   getOnlinePage,
+  getPreviewSet,
   getReadingProgress,
   saveReadingProgress,
   settingsGet,
@@ -84,7 +87,27 @@ function LoadingIndicator({
   return <div {...(dataProp ?? {})} className={className} role="status" aria-label={label} />;
 }
 
-export function ReaderPage({ item, startIndex = 0, onBack }: Props) {
+const persistPage = progressQueue(saveReadingProgress);
+
+export function ReaderPage(props: Props) {
+  const { item, startIndex } = props;
+  const [page, setPage] = useState<number>();
+  const [error, setError] = useState(false);
+  useEffect(() => {
+    let active = true;
+    settingsGet().then(s => initialPage(startIndex, s.reading_start_position === "first",
+      item.pages, () => getReadingProgress(item.gid)))
+      .then(p => { if (active) setPage(p); })
+      .catch(() => { if (active) setError(true); });
+    return () => { active = false; };
+  }, [item.gid, item.pages, startIndex]);
+  if (error) return <button onClick={props.onBack}>无法读取进度，返回详情</button>;
+  if (page === undefined) return <p>正在读取进度…</p>;
+  return <Reader {...props} startIndex={page} />;
+}
+
+function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
+  const site = useSite();
   const [index, setIndex] = useState(startIndex);
   const [images, setImages] = useState<Record<number, string>>({});
   const [direction, setDirection] = useState<Direction>("ltr");
@@ -92,14 +115,12 @@ export function ReaderPage({ item, startIndex = 0, onBack }: Props) {
   const [scale, setScale] = useState(100);
   const [fullscreen, setFullscreen] = useState(false);
   const [status, setStatus] = useState<"loading" | "error" | "ok">("loading");
-  // Reading prefs loaded once from global settings.
-  const [prefs, setPrefs] = useState<{ loaded: boolean; first: boolean }>({ loaded: false, first: false });
-
   const listRef = useRef<HTMLDivElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
   const drag = useRef<{ x: number; y: number; sl: number; st: number } | null>(null);
   const clickStart = useRef<{ x: number; y: number } | null>(null);
   const scrollRaf = useRef<number | null>(null);
+  const pendingRef = useRef(new Set<number>());
   const loadedRef = useRef<Set<number>>(new Set());
   const failedRef = useRef<Set<number>>(new Set());
   const isSeekingRef = useRef(false);
@@ -137,7 +158,7 @@ export function ReaderPage({ item, startIndex = 0, onBack }: Props) {
     }
   }, []);
 
-  // Load reading prefs once: direction, zoom, and whether to start from page 1.
+  // The parent has already resolved the initial page. Load display preferences here.
   useEffect(() => {
     let alive = true;
     settingsGet()
@@ -153,26 +174,18 @@ export function ReaderPage({ item, startIndex = 0, onBack }: Props) {
         } catch {
           /* ignore corrupt rotation value */
         }
-        setPrefs({ loaded: true, first: s.reading_start_position === "first" });
-      })
-      .catch(() => {
-        if (alive) setPrefs((p) => ({ ...p, loaded: true }));
-      });
-    return () => {
-      alive = false;
-    };
-  }, []);
-
-  // Resume from disk unless the user asked to start from page 1 or an explicit
-  // page was chosen (e.g. from the preview grid).
-  useEffect(() => {
-    if (startIndex !== undefined || !prefs.loaded || prefs.first) return;
-    getReadingProgress(item.gid)
-      .then((p) => {
-        if (p > 0 && p < item.pages) setIndex(p);
       })
       .catch(() => undefined);
-  }, [item.gid, item.pages, startIndex, prefs.loaded, prefs.first]);
+    return () => { alive = false; };
+  }, [site, item.gid]);
+
+  useEffect(() => {
+    persistPage(item.gid, index).catch(() => undefined);
+  }, [item.gid, index]);
+
+  const tokenFor = useMemo(() => previewTokens(
+    page => getPreviewSet(site, item.gid, item.token, page),
+  ), [site, item.gid, item.token]);
 
   const loadRange = useCallback(
     async (center: number) => {
@@ -186,7 +199,10 @@ export function ReaderPage({ item, startIndex = 0, onBack }: Props) {
       }
       if (jobs.length === 0) return;
 
+      jobs.sort((a, b) => Math.abs(a - center) - Math.abs(b - center));
       for (const i of jobs) {
+        if (pendingRef.current.has(i) || loadedRef.current.has(i) || failedRef.current.has(i)) continue;
+        pendingRef.current.add(i);
         let done = false;
         // Automatic retry: attempt up to MAX_RETRY times per page; on the final
         // attempt fall back to the original full-res link when it is available.
@@ -194,7 +210,7 @@ export function ReaderPage({ item, startIndex = 0, onBack }: Props) {
           attemptRef.current[i] = (attemptRef.current[i] ?? 0) + 1;
           let page: { imageUrl: string; originImageUrl?: string | null } | null = null;
           try {
-            page = await getOnlinePage(0, item.gid, item.token, i, "");
+            page = await getOnlinePage(site, item.gid, item.token, i, attempt === 0 ? await tokenFor(i) : "");
           } catch {
             page = null;
           }
@@ -226,12 +242,13 @@ export function ReaderPage({ item, startIndex = 0, onBack }: Props) {
             });
           }
         }
+        pendingRef.current.delete(i);
         if (!done) failedRef.current.add(i);
       }
       setFailed(new Set(failedRef.current));
       // eslint-disable-next-line react-hooks/exhaustive-deps
     },
-    [item.gid, item.token, item.pages],
+    [tokenFor, site, item.gid, item.token, item.pages],
   );
 
   const retry = useCallback(() => {
@@ -249,7 +266,6 @@ export function ReaderPage({ item, startIndex = 0, onBack }: Props) {
     setStatus(images[index] ? "ok" : failed.has(index) ? "error" : "loading");
     if (!images[index]) {
       loadRange(index);
-      saveReadingProgress(item.gid, index).catch(() => undefined);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [index, images, failed, loadRange, item.gid]);
@@ -259,6 +275,10 @@ export function ReaderPage({ item, startIndex = 0, onBack }: Props) {
     if (!el) return;
     el.querySelector<HTMLElement>(`[data-index="${p}"]`)?.scrollIntoView({ block: "start" });
   }, []);
+
+  useEffect(() => {
+    if (direction === "vertical") scrollToIndex(indexRef.current);
+  }, [direction, scrollToIndex]);
 
   const goto = useCallback(
     (p: number) => {

@@ -245,6 +245,24 @@ mod tests {
     }
 
     #[test]
+    fn selected_site_applies_to_browsing_preview_and_reader() {
+        locked(|| {
+            for (site, origin) in [(SITE_E, "https://e-hentai.org/"), (SITE_EX, "https://exhentai.org/")] {
+                for url in [
+                    crate::client::list_url::ListQuery { site, ..Default::default() }.build(),
+                    home_url(site),
+                    popular_url(site),
+                    gallery_detail_url(site, 7, "demo", 0, false),
+                    gallery_detail_url(site, 7, "demo", 1, false),
+                    gallery_page_url(site, 7, 3, "demo"),
+                ] {
+                    assert!(url.starts_with(origin));
+                }
+            }
+        });
+    }
+
+    #[test]
     fn detail_url_index() {
         locked(|| {
             let u = gallery_detail_url(SITE_E, 12345, "abcd", 2, false);

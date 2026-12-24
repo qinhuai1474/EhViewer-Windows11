@@ -153,8 +153,13 @@ export function renameGalleryDirs(preview: boolean): Promise<RenameReport> {
   return invoke<RenameReport>("rename_download_dirs", { preview });
 }
 
+export function downloadResume(gid: number): Promise<void> {
+  if (isMock()) return mockToggle(gid, "", "downloading");
+  return invoke("download_resume", { gid });
+}
+
 export function downloadStop(gid: number): Promise<void> {
-  if (isMock()) return mockToggle(gid, "", "wait");
+  if (isMock()) return mockToggle(gid, "", "paused");
   return invoke<null>("download_stop", { gid }).then(() => undefined);
 }
 
@@ -263,10 +268,22 @@ export function exportData(includeSensitive = false): Promise<string> {
   );
 }
 
-export function importData(json: string): Promise<{ importedDownloads: number; importedProgress: number }> {
+export interface ImportPreview {
+  full: boolean;
+  existing: number;
+  downloads: number;
+  progress: number;
+}
+
+export async function previewImport(json: string): Promise<ImportPreview> {
+  if (isMock()) throw new Error("请在桌面客户端中恢复备份");
+  return invoke("preview_import", { payload: JSON.parse(json) });
+}
+
+export function importData(json: string, confirmedCount?: number): Promise<{ importedDownloads: number; importedProgress: number }> {
   if (isMock()) return Promise.resolve({ importedDownloads: 0, importedProgress: 0 });
   const payload = JSON.parse(json);
-  return invoke<{ imported_downloads: number; imported_progress: number }>("import_data", { payload }).then(
+  return invoke<{ imported_downloads: number; imported_progress: number }>("import_data", { payload, confirmedCount }).then(
     (r) => ({ importedDownloads: r.imported_downloads, importedProgress: r.imported_progress }),
   );
 }

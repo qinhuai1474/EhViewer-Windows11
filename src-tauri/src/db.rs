@@ -13,6 +13,7 @@ pub enum DownloadState {
     Download,
     Finish,
     Failed,
+    Paused,
 }
 
 impl DownloadState {
@@ -23,6 +24,7 @@ impl DownloadState {
             DownloadState::Download => "downloading",
             DownloadState::Finish => "finished",
             DownloadState::Failed => "failed",
+            DownloadState::Paused => "paused",
         }
     }
 }
@@ -90,6 +92,7 @@ impl DownloadState {
             2 => DownloadState::Download,
             3 => DownloadState::Finish,
             4 => DownloadState::Failed,
+            5 => DownloadState::Paused,
             _ => DownloadState::None,
         }
     }
@@ -101,6 +104,7 @@ impl DownloadState {
             DownloadState::Download => 2,
             DownloadState::Finish => 3,
             DownloadState::Failed => 4,
+            DownloadState::Paused => 5,
         }
     }
 }
@@ -168,14 +172,18 @@ impl Db {
 
     pub fn upsert_download(&self, rec: &DownloadRecord) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap();
+        Self::write_download(&conn, rec)
+    }
+
+    fn write_download(conn: &Connection, rec: &DownloadRecord) -> rusqlite::Result<()> {
         conn.execute(
             "INSERT INTO downloads(gid,token,title,label,artist,language,circle,state,total,complete,dir,url,thumb)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'','',?11)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
              ON CONFLICT(gid) DO UPDATE SET
                token=excluded.token, title=excluded.title, label=excluded.label,
                artist=excluded.artist, language=excluded.language, circle=excluded.circle,
                state=excluded.state, total=excluded.total, complete=excluded.complete,
-               thumb=excluded.thumb",
+               dir=excluded.dir, url=excluded.url, thumb=excluded.thumb",
             rusqlite::params![
                 rec.gid,
                 rec.token,
@@ -187,9 +195,42 @@ impl Db {
                 rec.state,
                 rec.total,
                 rec.complete,
+                rec.dir,
+                rec.url,
                 rec.thumb
             ],
         )?;
+        Ok(())
+    }
+
+    pub fn resume_download(&self, gid: u64) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute("UPDATE downloads SET state=?2 WHERE gid=?1",
+            rusqlite::params![gid, DownloadState::Wait.as_i32()])?;
+        if changed == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
+        Ok(())
+    }
+
+    pub fn restore_backup(
+        &self, records: &[DownloadRecord], progress: &[(u64, u32)],
+        confirmed: Option<usize>,
+        save_settings: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let count: usize = tx.query_row("SELECT COUNT(*) FROM downloads", [], |r| r.get(0))?;
+        anyhow::ensure!(confirmed == Some(count), "download count changed");
+        tx.execute("DELETE FROM downloads", [])?;
+        for rec in records { Self::write_download(&tx, rec)?; }
+        for &(gid, page) in progress {
+            tx.execute(
+                "INSERT INTO reading_progress(gid,page,updated) VALUES(?1,?2,unixepoch())
+                 ON CONFLICT(gid) DO UPDATE SET page=excluded.page, updated=excluded.updated",
+                rusqlite::params![gid, page],
+            )?;
+        }
+        save_settings()?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -207,8 +248,7 @@ impl Db {
     pub fn get_download(&self, gid: u64) -> rusqlite::Result<Option<DownloadRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT gid,token,title,label,artist,language,circle,state,total,complete,dir,url,thumb FROM downloads WHERE gid=?1")
-            .unwrap();
+            .prepare("SELECT gid,token,title,label,artist,language,circle,state,total,complete,dir,url,thumb FROM downloads WHERE gid=?1")?;
         let mut rows = stmt.query_map([gid], map_record)?;
         rows.next().transpose()
     }
@@ -288,7 +328,7 @@ impl Db {
             rusqlite::params![gid],
             |r| r.get(0),
         )
-        .or_else(|_| Ok(0))
+        .or_else(|e| match e { rusqlite::Error::QueryReturnedNoRows => Ok(0), other => Err(other) })
     }
 
     pub fn set_download_state(&self, gid: u64, state: i32) -> rusqlite::Result<()> {

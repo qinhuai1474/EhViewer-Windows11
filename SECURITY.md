@@ -9,8 +9,19 @@ Never commit or publish:
 - proxy URLs containing credentials, private keys, API keys or tokens
 - `docs/skill-handoff.md`, `release/`, `src-tauri/target/` or a raw workspace ZIP
 
-Portable exports exclude session cookies, H@H credentials, local paths, custom network configuration, downloads and reading progress by default. Enabling the export checkbox includes those values and produces a file that must be treated like a password.
+Portable exports omit session cookies, H@H credentials, local paths, proxy and host overrides, custom DoH URLs, download records and reading progress. Other preferences may still be personal. Review them before sharing.
 
+## Restoring backups
+
+Version 2 uses `contains_sensitive_data` to select the import behavior.
+
+- `false` preserves the destination's credentials, paths and custom network fields. Download records and reading progress are left untouched.
+- `true` allows sensitive settings to be restored. A supplied downloads array replaces the current download records, even when empty. Reading progress is updated per gallery. Image files are not bundled.
+- Version 2 requires a boolean flag. Legacy backups without a version or with version 1 and no flag are treated as full backups. Invalid records and duplicate gallery IDs abort the import. Only import trusted files.
+
+Pause all downloads before a full restore. Review the number of records to be replaced before confirming. The database updates run in one transaction. Folder links are rebuilt only for existing directories matching the configured download layout.
+
+The optional full export is plaintext JSON. Windows DPAPI protects session cookies in the application's settings file. It does not protect exported JSON. If cookie encryption fails, saving returns an error instead of writing plaintext cookies.
 ## Building releases
 
 Use:

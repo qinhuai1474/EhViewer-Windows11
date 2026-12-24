@@ -1,9 +1,11 @@
+import { useSite } from "../lib/Site";
+import { galleryUrl } from "../lib/session";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   downloadDelete,
   downloadList,
   downloadRelabel,
-  downloadStart,
+  downloadResume,
   downloadStop,
   onDownloadChanged,
   onDownloadProgress,
@@ -19,6 +21,7 @@ const DEFAULT_LABEL = "默认";
 
 const STATE_TEXT: Record<string, string> = {
   none: "未开始",
+  paused: "已暂停",
   wait: "等待",
   downloading: "下载中",
   finished: "已完成",
@@ -26,6 +29,7 @@ const STATE_TEXT: Record<string, string> = {
 };
 
 export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void }) {
+  const site = useSite();
   const [items, setItems] = useState<DownloadItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -171,8 +175,8 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
     setError(null);
     runBatch(
       selectedGids
-        .filter((i) => i.state === "wait" || i.state === "failed" || i.state === "none")
-        .map((i) => () => downloadStart(i.gid, i.token, i.title, i.label, "", "", "", i.total, i.url, i.thumb)),
+        .filter((i) => i.state === "paused" || i.state === "failed" || i.state === "none")
+        .map((i) => () => downloadResume(i.gid)),
     );
   };
   const batchStop = () => {
@@ -298,12 +302,12 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
             showThumb={showThumb}
             onToggle={() => toggle(d.gid)}
             onStart={() =>
-              run(d.gid, downloadStart(d.gid, d.token, d.title, d.label, "", "", "", d.total, d.url, d.thumb))
+              run(d.gid, downloadResume(d.gid))
             }
             onStop={() => run(d.gid, downloadStop(d.gid))}
             onDelete={() => setDeleteFor([d.gid])}
             onRelabel={() => setRelabelFor([d.gid])}
-            onOpen={() => onOpen?.(toGalleryItem(d))}
+            onOpen={() => onOpen?.(toGalleryItem(d, site))}
           />
         ))}
       </div>
@@ -397,9 +401,9 @@ function DownloadRow({
         </span>
       </div>
       <div className="dl-row-actions">
-        {item.state === "failed" || item.state === "wait" || item.state === "none" ? (
+        {item.state === "failed" || item.state === "paused" || item.state === "none" ? (
           <button className="primary" onClick={onStart} disabled={busy}>继续</button>
-        ) : active ? (
+        ) : active || item.state === "wait" ? (
           <button onClick={onStop} disabled={busy}>暂停</button>
         ) : item.state === "finished" ? (
           <span className="dl-dir" title={item.dir}>已完成</span>
@@ -505,7 +509,7 @@ function RelabelDialog({
   );
 }
 
-function toGalleryItem(d: DownloadItem): GalleryItem {
+function toGalleryItem(d: DownloadItem, site: number): GalleryItem {
   return {
     gid: d.gid,
     token: d.token,
@@ -519,6 +523,6 @@ function toGalleryItem(d: DownloadItem): GalleryItem {
     thumbWidth: 250,
     thumbHeight: 350,
     tags: [],
-    url: d.url || `https://e-hentai.org/g/${d.gid}/${d.token}/`,
+    url: d.url || galleryUrl(site, d.gid, d.token),
   };
 }
