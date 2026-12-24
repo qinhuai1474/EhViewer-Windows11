@@ -62,6 +62,17 @@ export function getPreviewSet(
   return invoke<PreviewItem[]>("get_preview_set", { site, gid, token, index });
 }
 
+export async function downloadedPage(gid: number, index: number): Promise<string | null> {
+  if (isMock()) return null;
+  const src = await invoke<string | null>("downloaded_page", { gid, index });
+  if (!src) return null;
+  // A truncated file can have a valid header. Fall back before displaying it.
+  const image = new Image();
+  image.src = src;
+  await image.decode();
+  return src;
+}
+
 export function getOnlinePage(
   site: number,
   gid: number,

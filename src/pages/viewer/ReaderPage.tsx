@@ -1,8 +1,9 @@
 import { useSite } from "../../lib/Site";
 import { initialPage, progressQueue, previewTokens } from "../../lib/session";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { GalleryItem } from "../../types";
 import {
+  downloadedPage,
   getOnlinePage,
   getPreviewSet,
   getReadingProgress,
@@ -103,7 +104,7 @@ export function ReaderPage(props: Props) {
   }, [item.gid, item.pages, startIndex]);
   if (error) return <button onClick={props.onBack}>无法读取进度，返回详情</button>;
   if (page === undefined) return <p>正在读取进度…</p>;
-  return <Reader {...props} startIndex={page} />;
+  return <Reader key={item.gid} {...props} startIndex={page} />;
 }
 
 function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
@@ -114,7 +115,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
   const [zoom, setZoom] = useState<Zoom>("fit_width");
   const [scale, setScale] = useState(100);
   const [fullscreen, setFullscreen] = useState(false);
-  const [status, setStatus] = useState<"loading" | "error" | "ok">("loading");
+  const [heldPage, setHeldPage] = useState<number>();
   const listRef = useRef<HTMLDivElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
   const drag = useRef<{ x: number; y: number; sl: number; st: number } | null>(null);
@@ -203,6 +204,14 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
       for (const i of jobs) {
         if (pendingRef.current.has(i) || loadedRef.current.has(i) || failedRef.current.has(i)) continue;
         pendingRef.current.add(i);
+        const local = await downloadedPage(item.gid, i).catch(() => null);
+        if (local) {
+          loadedRef.current.add(i);
+          pendingRef.current.delete(i);
+          failedRef.current.delete(i);
+          setImages(prev => ({ ...prev, [i]: local }));
+          continue;
+        }
         let done = false;
         // Automatic retry: attempt up to MAX_RETRY times per page; on the final
         // attempt fall back to the original full-res link when it is available.
@@ -243,9 +252,11 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
           }
         }
         pendingRef.current.delete(i);
-        if (!done) failedRef.current.add(i);
+        if (!done) {
+          failedRef.current.add(i);
+          setFailed(new Set(failedRef.current));
+        }
       }
-      setFailed(new Set(failedRef.current));
       // eslint-disable-next-line react-hooks/exhaustive-deps
     },
     [tokenFor, site, item.gid, item.token, item.pages],
@@ -262,13 +273,24 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadRange, index]);
 
+  const ready = !!images[index];
+  // Advance the nearby preload window even when the new page was already cached.
   useEffect(() => {
-    setStatus(images[index] ? "ok" : failed.has(index) ? "error" : "loading");
-    if (!images[index]) {
-      loadRange(index);
+    void loadRange(index);
+  }, [index, loadRange, ready]);
+
+  // Keep the last decoded frame mounted across short reads. A sustained miss
+  // still shows progress, and a failed page always shows its retry action.
+  const vertical = direction === "vertical";
+  const pageFailed = failed.has(index);
+  useEffect(() => {
+    if (vertical || pageFailed) setHeldPage(undefined);
+    else if (ready) setHeldPage(index);
+    else if (heldPage !== undefined) {
+      const timer = window.setTimeout(() => setHeldPage(undefined), 200);
+      return () => window.clearTimeout(timer);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [index, images, failed, loadRange, item.gid]);
+  }, [index, ready, pageFailed, vertical, heldPage]);
 
   const scrollToIndex = useCallback((p: number) => {
     const el = listRef.current;
@@ -546,8 +568,8 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
     [],
   );
 
-  const contentImg = images[index];
-  const vertical = direction === "vertical";
+  const displayIndex = ready || pageFailed ? index : heldPage ?? index;
+  const contentImg = images[displayIndex];
 
   // Vertical renders a sliding, contiguous window around the current page so the
   // DOM count stays bounded no matter how far into a long gallery we scroll.
@@ -590,7 +612,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
       setImages((prev) => {
         const keys = Object.keys(prev).map(Number);
         if (keys.length <= MAX_PAGER_PAGES) return prev;
-        const sorted = [...keys].sort((a, b) => Math.abs(b - index) - Math.abs(a - index));
+        const sorted = [...keys].sort((a, b) => Math.abs(a - index) - Math.abs(b - index));
         const keep = new Set(sorted.slice(0, MAX_PAGER_PAGES));
         const next: Record<number, string> = {};
         for (const k of keys) if (keep.has(k)) next[k] = prev[k];
@@ -599,17 +621,14 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
     }
   }, [item.pages, index, images, forwardPreload]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Drop `loadedRef` entries whose image was evicted so a revisit re-fetches.
-  useEffect(() => {
-    const cur = new Set(Object.keys(images).map(Number));
-    let changed = false;
-    for (const v of [...loadedRef.current]) {
-      if (!cur.has(v)) {
-        loadedRef.current.delete(v);
-        changed = true;
-      }
+  // Only release pages removed from a committed frame. Other reads may
+  // have finished already while their React updates are still queued.
+  const committedPages = useRef<number[]>([]);
+  useLayoutEffect(() => {
+    for (const page of committedPages.current) {
+      if (!(page in images)) loadedRef.current.delete(page);
     }
-    if (changed) setFailed(new Set(failedRef.current));
+    committedPages.current = Object.keys(images).map(Number);
   }, [images]);
 
   // Vertical forward prefetch: when the reader nears the bottom of the loaded
@@ -643,6 +662,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
     (async () => {
       try {
         for (let c = from; c <= to; c += 3) {
+          if (verticalRef.current || Math.abs(indexRef.current - index) > forwardPreload + 2) break;
           await loadRange(c);
         }
       } finally {
@@ -732,7 +752,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
           </label>
         )}
         <button onClick={toggleFs}>{fullscreen ? "退出全屏" : "全屏"}</button>
-        {status === "error" && <span className="reader-status">{STATUS_TEXT[status]}</span>}
+        {pageFailed && <span className="reader-status">{STATUS_TEXT.error}</span>}
       </div>
 
       <div
@@ -774,7 +794,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
             <div ref={sentinelRef} className="reader-sentinel" aria-hidden="true" />
           </>
         ) : contentImg ? (
-          <img src={contentImg} alt={`第 ${index + 1} 页`} className="reader-img" style={{ ...imgStyleFor(zoom), ...adjStyleFor(adjMap[index]) }} />
+          <img src={contentImg} alt={`第 ${displayIndex + 1} 页`} className="reader-img" style={{ ...imgStyleFor(zoom), ...adjStyleFor(adjMap[displayIndex]) }} />
         ) : failed.has(index) ? (
           <div className="reader-fail">
             <p>图片加载失败（该页可能受限或网络异常）</p>

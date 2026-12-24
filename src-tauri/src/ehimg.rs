@@ -236,6 +236,29 @@ fn guess_ext(url: &str) -> &'static str {
     "bin"
 }
 
+/// Resolve only app-managed pages; the webview never supplies a filesystem path.
+pub(crate) fn downloaded_page(db: &crate::db::Db, gid: u64, index: u32) -> Option<String> {
+    use crate::download::spider::{self, SpiderInfo, SPIDER_INFO_FILENAME};
+    let rec = db.get_download(gid).ok()??;
+    if index >= rec.total || rec.dir.is_empty() { return None; }
+    let dir = Path::new(&rec.dir);
+    let marker = dir.join(SPIDER_INFO_FILENAME);
+    if marker.is_file() {
+        if SpiderInfo::read(&marker)?.gid != gid { return None; }
+    } else if !dir.file_name()?.to_str()?.starts_with(&format!("{gid}-")) {
+        return None;
+    }
+    for ext in spider::IMAGE_EXTS {
+        let path = dir.join(spider::image_filename(index, ext));
+        if !path.is_file() || path.is_symlink() { continue; }
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        let Some(kind) = spider::detect_image_ext(&bytes) else { continue };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        return Some(format!("data:{};base64,{encoded}", content_type(kind)));
+    }
+    None
+}
+
 fn content_type(ext: &str) -> &'static str {
     match ext {
         "jpg" | "jpeg" => "image/jpeg",
@@ -263,6 +286,33 @@ mod tests {
         let img = to_ehimg_url(target);
         let decoded = decode_target(img.trim_start_matches("ehimg://i/")).unwrap();
         assert_eq!(decoded, target);
+    }
+
+    #[test]
+    fn local_pages_work_for_partial_and_finished_downloads() {
+        use crate::download::spider::{write_image, SpiderInfo, SPIDER_INFO_FILENAME};
+        use crate::db::{Db, DownloadRecord, DownloadState};
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let dir = std::env::temp_dir().join(format!("7-ehv-reader-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let rec = DownloadRecord {
+            gid: 7, token: "demo".into(), title: "sample".into(), label: String::new(),
+            artist: String::new(), language: String::new(), group: String::new(),
+            state: DownloadState::Paused.as_i32(), total: 3, complete: 1,
+            dir: dir.to_string_lossy().into_owned(), url: String::new(), thumb: String::new(),
+        };
+        db.upsert_download(&rec).unwrap();
+        write_image(&dir, 1, b"GIF89a").unwrap();
+        std::fs::write(dir.join("00000003.jpg"), b"<html>error</html>").unwrap();
+        assert_eq!(downloaded_page(&db, 7, 1).unwrap(), "data:image/gif;base64,R0lGODlh");
+        for i in [0, 2, u32::MAX] { assert!(downloaded_page(&db, 7, i).is_none()); }
+        assert!(downloaded_page(&db, 8, 1).is_none());
+        db.set_download_state(7, DownloadState::Finish.as_i32()).unwrap();
+        for gid in [7, 8] {
+            SpiderInfo { gid, ..Default::default() }.write(&dir.join(SPIDER_INFO_FILENAME)).unwrap();
+            assert_eq!(downloaded_page(&db, 7, 1).is_some(), gid == 7);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

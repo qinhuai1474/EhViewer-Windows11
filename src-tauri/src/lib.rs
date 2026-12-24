@@ -6,6 +6,7 @@ pub mod download;
 pub mod dpapi;
 pub mod ehimg;
 pub mod settings;
+mod split;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -144,6 +145,13 @@ fn build_list_url(
         ..Default::default()
     };
     q.build()
+}
+
+#[tauri::command]
+async fn downloaded_page(app: tauri::AppHandle, gid: u64, index: u32) -> Option<String> {
+    let db = app.state::<AppState>().db.clone();
+    tauri::async_runtime::spawn_blocking(move || ehimg::downloaded_page(&db, gid, index))
+        .await.ok().flatten()
 }
 
 /// Fetches an image via the backend (with proper UA/Referer/cookies) and
@@ -685,6 +693,10 @@ pub fn run() {
             get_online_page,
             get_gallery_metadata,
             resolve_showpage,
+            split::split_sources,
+            split::split_thumbnail,
+            split::split_gallery,
+            downloaded_page,
             fetch_image,
             fetch_image_progress,
             build_list_url,

@@ -2,7 +2,7 @@ import { useSite } from "../../lib/Site";
 import { galleryUrl } from "../../lib/session";
 import { useEffect, useState } from "react";
 import type { GalleryItem } from "../../types";
-import { downloadStart, getGalleryDetail } from "../../lib/api";
+import { downloadList, downloadStart, getGalleryDetail } from "../../lib/api";
 import { RemoteImg } from "../../components/RemoteImg";
 import "./viewer.css";
 
@@ -18,11 +18,16 @@ export function DetailPage({ item, onBack, onPreviews, onRead }: Props) {
   const [detail, setDetail] = useState<import("../../lib/types").GalleryDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showJpn, setShowJpn] = useState(false);
+  const [hasLocal, setHasLocal] = useState(false);
   const [dlMsg, setDlMsg] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
     setDlMsg(null);
+    setHasLocal(false);
+    downloadList().then(rows => {
+      if (alive) setHasLocal(rows.some(row => row.gid === item.gid && row.complete > 0));
+    }).catch(() => undefined);
     getGalleryDetail(site, item.gid, item.token)
       .then((d) => alive && setDetail(d))
       .catch((e) => alive && setError(String(e)));
@@ -72,6 +77,9 @@ export function DetailPage({ item, onBack, onPreviews, onRead }: Props) {
   return (
     <section className="page v-detail">
       <button className="back" onClick={onBack}>← 返回</button>
+      {!d && hasLocal && (
+        <button className="primary" onClick={() => onRead(0)}>阅读已下载内容</button>
+      )}
       {error ? (
         <div className="state">
           <p>详情加载失败：{error}</p>

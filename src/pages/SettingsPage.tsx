@@ -1,3 +1,4 @@
+import { SplitPicker } from "./SplitGallery";
 import { useEffect, useState } from "react";
 import {
   cookieSave,
@@ -67,6 +68,7 @@ export function SettingsPage() {
   const [renameTerms, setRenameTerms] = useState<string[]>([]);
   const [termInput, setTermInput] = useState("");
   const [renamePreview, setRenamePreview] = useState<RenameReport | null>(null);
+  const [splitting, setSplitting] = useState(false);
   const [renameBusy, setRenameBusy] = useState(false);
 
   useEffect(() => {
@@ -258,6 +260,7 @@ export function SettingsPage() {
     } finally { setImportBusy(false); }
   };
 
+  if (splitting) return <SplitPicker back={() => setSplitting(false)} />;
   if (!settings) {
     return (
       <section className="page">
@@ -375,6 +378,7 @@ export function SettingsPage() {
           <button className="primary" onClick={scanPreview} disabled={renameBusy}>
             {renameBusy ? "处理中…" : "扫描并预览"}
           </button>
+          <button disabled={renameBusy} onClick={() => setSplitting(true)}>拆分</button>
         </div>
         <p className="st-hint">先扫描预览再执行；取消不会有任何改动。</p>
       </Section>

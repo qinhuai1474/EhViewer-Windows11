@@ -12,14 +12,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-
 use crate::client::client;
 use crate::client::data::PreviewItem;
 use crate::client::engine;
 use crate::client::err::{EhError, EhResult};
 use crate::client::url;
 
-use super::spider::{first_missing_page, page_exists, scan_completed_pages, write_image};
+use super::spider::{completed_pages, write_image};
+use tokio::sync::Semaphore;
 
 /// Result of a completed `SpiderQueen.run()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,8 +34,11 @@ pub enum QueenResult {
 
 /// Abstraction over how a single page image is obtained, so the worker state
 /// machine can be tested without a live network.
+type FetchFuture<'a, T> = Pin<Box<dyn Future<Output = EhResult<T>> + Send + 'a>>;
+
 pub trait ImageFetcher: Send + Sync {
-    fn fetch(&self, index: u32) -> Pin<Box<dyn Future<Output = EhResult<Vec<u8>>> + Send + '_>>;
+    fn resolve(&self, index: u32) -> FetchFuture<'_, String>;
+    fn fetch(&self, index: u32, url: String) -> FetchFuture<'_, Vec<u8>>;
 }
 
 /// Resolves each page's `p_token` (from preview sets) and downloads the full-size
@@ -47,7 +50,7 @@ pub struct NetworkImageFetcher {
     always_original: bool,
     preview_lock: tokio::sync::Mutex<()>,
     ptok: RwLock<std::collections::HashMap<u32, String>>,
-    per_page: std::sync::atomic::AtomicU32,
+    per_page: AtomicU32,
 }
 
 impl NetworkImageFetcher {
@@ -59,7 +62,7 @@ impl NetworkImageFetcher {
             always_original,
             preview_lock: tokio::sync::Mutex::new(()),
             ptok: RwLock::new(std::collections::HashMap::new()),
-            per_page: std::sync::atomic::AtomicU32::new(0),
+            per_page: AtomicU32::new(0),
         }
     }
 
@@ -76,7 +79,9 @@ impl NetworkImageFetcher {
         let _guard = self.preview_lock.lock().await;
         if self.per_page.load(Ordering::Relaxed) == 0 {
             let first = engine::get_preview_set(self.site, self.gid, &self.token, 0).await?;
-            if first.is_empty() { return Err(EhError::Parse("预览列表为空".into())); }
+            if first.is_empty() {
+                return Err(EhError::Parse("预览列表为空".into()));
+            }
             self.record_items(first);
         }
         if let Some(token) = self.ptok.read().unwrap().get(&index).cloned() {
@@ -118,13 +123,13 @@ impl NetworkImageFetcher {
 }
 
 impl ImageFetcher for NetworkImageFetcher {
-    fn fetch(&self, index: u32) -> Pin<Box<dyn Future<Output = EhResult<Vec<u8>>> + Send + '_>> {
+    fn resolve(&self, index: u32) -> FetchFuture<'_, String> {
         // `self` is borrowed (lifetime `'_`), so the future may reuse the shared
         // p_token cache without owning any state.
-        let referer = url::gallery_detail_url(self.site, self.gid, &self.token, 0, false);
         Box::pin(async move {
             let p_tok = self.resolve_ptoken(index).await?;
-            let online = engine::get_online_page(self.site, self.gid, &self.token, index, &p_tok).await?;
+            let online =
+                engine::get_online_page(self.site, self.gid, &self.token, index, &p_tok).await?;
             // Default to the direct reading-page image (a real webp/jpg). Only
             // download the `/fullimg` original when the user enabled it — the
             // origin link needs a session showkey and often returns an HTML
@@ -139,8 +144,13 @@ impl ImageFetcher for NetworkImageFetcher {
             if url.is_empty() {
                 return Err(EhError::Parse("empty image url".into()));
             }
-            client::get_bytes(&url, Some(&referer)).await
+            Ok(url)
         })
+    }
+
+    fn fetch(&self, _index: u32, url: String) -> FetchFuture<'_, Vec<u8>> {
+        let referer = url::gallery_detail_url(self.site, self.gid, &self.token, 0, false);
+        Box::pin(async move { client::get_bytes(&url, Some(&referer)).await })
     }
 }
 
@@ -207,86 +217,61 @@ impl SpiderQueen {
     /// Runs the download task to completion, cancellation, or failure.
     pub async fn run(&self) -> QueenResult {
         let inner = self.inner.as_ref();
-        std::fs::create_dir_all(&inner.dir).ok();
-
-        let base = scan_completed_pages(&inner.dir, inner.total);
-        if base >= inner.total {
-            return QueenResult::Done { complete: base };
+        let dir = inner.dir.clone();
+        let total = inner.total;
+        let scan = tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&dir)?;
+            completed_pages(&dir, total)
+        })
+        .await;
+        let Ok(Ok(existing)) = scan else {
+            return QueenResult::Failed {
+                complete: 0,
+                failed: total,
+            };
+        };
+        let mut done = existing.len() as u32;
+        let mut missing = (0..total).filter(|i| !existing.contains(i));
+        let mut failed = 0;
+        // Allow one lookahead job per gallery. Only the URL is prepared while
+        // all transfer slots are occupied; decoded bytes are never queued.
+        let transfers = Arc::new(Semaphore::new(inner.threads));
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            while tasks.len() < inner.threads + 1 && !inner.cancel.load(Ordering::Relaxed) {
+                let Some(index) = missing.next() else { break };
+                let job = self.inner.clone();
+                let slots = transfers.clone();
+                tasks.spawn(async move {
+                    let bytes = fetch_with_retry(&job, index, &slots).await?;
+                    if job.cancel.load(Ordering::Relaxed) {
+                        return Err(EhError::Network("已取消".into()));
+                    }
+                    write_image(&job.dir, index, &bytes)
+                        .map(|_| ())
+                        .map_err(|_| EhError::Internal("图片写入失败".into()))
+                });
+            }
+            let Some(result) = tasks.join_next().await else {
+                break;
+            };
+            if matches!(result, Ok(Ok(()))) {
+                done += 1;
+                if let Some(cb) = &inner.on_page {
+                    cb(done, total);
+                }
+            } else {
+                failed += 1;
+            }
         }
-        let start = first_missing_page(&inner.dir, inner.total);
-
-        let next = Arc::new(AtomicU32::new(start));
-        let complete = Arc::new(AtomicU32::new(base));
-        let failed = Arc::new(AtomicU32::new(0));
-
-        let mut set = tokio::task::JoinSet::new();
-        for _ in 0..inner.threads {
-            let q = self.clone();
-            let next = next.clone();
-            let complete = complete.clone();
-            let failed = failed.clone();
-            set.spawn(async move { q.inner_worker(next, complete, failed).await });
-        }
-        while set.join_next().await.is_some() {}
-
-        let done = complete.load(Ordering::SeqCst);
-        let f = failed.load(Ordering::SeqCst);
-
         if inner.cancel.load(Ordering::Relaxed) {
             QueenResult::Cancelled { complete: done }
-        } else if done >= inner.total {
+        } else if done == total {
             QueenResult::Done { complete: done }
         } else {
-            QueenResult::Failed { complete: done, failed: f }
-        }
-    }
-
-    async fn inner_worker(
-        &self,
-        next: Arc<AtomicU32>,
-        complete: Arc<AtomicU32>,
-        failed: Arc<AtomicU32>,
-    ) {
-        let inner = self.inner.as_ref();
-        loop {
-            if inner.cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let i = next.fetch_add(1, Ordering::SeqCst);
-            if i >= inner.total {
-                return;
-            }
-            if page_exists(&inner.dir, i) {
-                continue;
-            }
-            match fetch_with_retry(
-                inner.fetcher.as_ref(),
-                i,
-                inner.max_retries,
-                inner.idle_timeout,
-                inner.cancel.clone(),
-            )
-            .await
-            {
-                Ok(bytes) => {
-                    if inner.cancel.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if write_image(&inner.dir, i, &bytes).is_ok() {
-                        let c = complete.fetch_add(1, Ordering::SeqCst) + 1;
-                        if let Some(cb) = inner.on_page.as_ref() {
-                            cb(c, inner.total);
-                        }
-                    } else {
-                        failed.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
-                Err(_) => {
-                    if inner.cancel.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    failed.fetch_add(1, Ordering::SeqCst);
-                }
+            QueenResult::Failed {
+                complete: done,
+                failed,
             }
         }
     }
@@ -294,27 +279,43 @@ impl SpiderQueen {
 
 /// Fetches one page with exponential-backoff retry and an idle timeout.
 async fn fetch_with_retry(
-    fetcher: &dyn ImageFetcher,
+    job: &SpiderQueenInner,
     index: u32,
-    max_retries: u32,
-    idle: Duration,
-    cancel: Arc<AtomicBool>,
+    slots: &Semaphore,
 ) -> EhResult<Vec<u8>> {
     let mut attempt = 0u32;
     let mut last: EhError;
+    let idle = job.idle_timeout;
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if job.cancel.load(Ordering::Relaxed) {
             return Err(EhError::Network("已取消".into()));
         }
-        let fut = fetcher.fetch(index);
-        match tokio::time::timeout(idle, fut).await {
-            Ok(Ok(bytes)) if !bytes.is_empty() => return Ok(bytes),
-            Ok(Ok(_)) => last = EhError::Internal("图片内容为空".into()),
-            Ok(Err(e)) => last = e,
-            Err(_) => last = EhError::Network("请求超时".into()),
+        // A retry must obtain a fresh URL. Waiting for a transfer permit
+        // is not network inactivity and must not consume the timeout.
+        let fut = async {
+            let started = tokio::time::Instant::now();
+            let url = tokio::time::timeout(idle, job.fetcher.resolve(index))
+                .await
+                .map_err(|_| EhError::Network("解析超时".into()))??;
+            let remaining = idle.saturating_sub(started.elapsed());
+            let _slot = slots
+                .acquire()
+                .await
+                .map_err(|_| EhError::Internal("下载队列已关闭".into()))?;
+            if job.cancel.load(Ordering::Relaxed) {
+                return Err(EhError::Network("已取消".into()));
+            }
+            tokio::time::timeout(remaining, job.fetcher.fetch(index, url))
+                .await
+                .map_err(|_| EhError::Network("请求超时".into()))?
+        };
+        match fut.await {
+            Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
+            Ok(_) => last = EhError::Internal("图片内容为空".into()),
+            Err(e) => last = e,
         }
         attempt += 1;
-        if attempt > max_retries {
+        if attempt > job.max_retries || job.cancel.load(Ordering::Relaxed) {
             return Err(last);
         }
         let backoff = Duration::from_secs(1u64 << attempt.min(3));
@@ -324,6 +325,7 @@ async fn fetch_with_retry(
 
 #[cfg(test)]
 mod tests {
+    use super::super::spider::scan_completed_pages;
     use super::*;
 
     struct MockFetcher {
@@ -334,7 +336,10 @@ mod tests {
     }
 
     impl ImageFetcher for MockFetcher {
-        fn fetch(&self, index: u32) -> Pin<Box<dyn Future<Output = EhResult<Vec<u8>>> + Send + '_>> {
+        fn resolve(&self, index: u32) -> FetchFuture<'_, String> {
+            Box::pin(async move { Ok(index.to_string()) })
+        }
+        fn fetch(&self, index: u32, _url: String) -> FetchFuture<'_, Vec<u8>> {
             let tag = self.tag;
             let fails = self.fail_first.get(&index).copied().unwrap_or(0);
             let delay = self.delay_ms;
@@ -414,22 +419,29 @@ mod tests {
 
     #[tokio::test]
     async fn retries_transient_failure_then_succeeds() {
-        // Global fetch counter to make the first calls for index 0 fail, then succeed.
-        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        CALLS.store(0, Ordering::SeqCst);
-        struct RetryMock;
+        struct RetryMock(AtomicU32);
         impl ImageFetcher for RetryMock {
-            fn fetch(&self, index: u32) -> Pin<Box<dyn Future<Output = EhResult<Vec<u8>>> + Send + '_>> {
+            fn resolve(&self, index: u32) -> FetchFuture<'_, String> {
                 Box::pin(async move {
-                    let n = CALLS.fetch_add(1, Ordering::SeqCst);
-                    if index == 0 && n < 2 {
-                        Err(EhError::Network("boom".into()))
+                    let version = if index == 0 {
+                        self.0.fetch_add(1, Ordering::SeqCst)
+                    } else {
+                        1
+                    };
+                    Ok(version.to_string())
+                })
+            }
+            fn fetch(&self, index: u32, url: String) -> FetchFuture<'_, Vec<u8>> {
+                Box::pin(async move {
+                    if url == "0" {
+                        Err(EhError::Network("expired".into()))
                     } else {
                         Ok(vec![0xFF, 0xD8, 0xFF, index as u8, 0])
                     }
                 })
             }
         }
+        let fetcher = Arc::new(RetryMock(AtomicU32::new(0)));
         let dir = tmp_dir("queen-retry");
         std::fs::create_dir_all(&dir).unwrap();
         let q = SpiderQueen::new(
@@ -438,12 +450,106 @@ mod tests {
             Duration::from_secs(2),
             3,
             dir.clone(),
-            Arc::new(RetryMock),
+            fetcher.clone(),
             Arc::new(AtomicBool::new(false)),
         );
         let res = q.run().await;
         assert_eq!(res, QueenResult::Done { complete: 3 });
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    struct GatedFetcher {
+        resolved: std::sync::Mutex<Vec<u32>>,
+        started: AtomicU32,
+        release: Semaphore,
+    }
+
+    impl ImageFetcher for GatedFetcher {
+        fn resolve(&self, index: u32) -> FetchFuture<'_, String> {
+            Box::pin(async move {
+                self.resolved.lock().unwrap().push(index);
+                Ok(index.to_string())
+            })
+        }
+        fn fetch(&self, index: u32, url: String) -> FetchFuture<'_, Vec<u8>> {
+            Box::pin(async move {
+                assert_eq!(url, index.to_string());
+                self.started.fetch_add(1, Ordering::SeqCst);
+                self.release.acquire().await.unwrap().forget();
+                Ok(b"GIF89a".to_vec())
+            })
+        }
+    }
+
+    async fn gated_resume(cancel_queued: bool) {
+        let dir = tmp_dir(if cancel_queued {
+            "queen-stop-ready"
+        } else {
+            "queen-lookahead"
+        });
+        std::fs::create_dir(&dir).unwrap();
+        write_image(&dir, 1, b"GIF89a-existing").unwrap();
+        let fetcher = Arc::new(GatedFetcher {
+            resolved: Default::default(),
+            started: AtomicU32::new(0),
+            release: Semaphore::new(0),
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let q = SpiderQueen::new(
+            5,
+            1,
+            Duration::from_secs(5),
+            0,
+            dir.clone(),
+            fetcher.clone(),
+            cancel.clone(),
+        );
+        let task = tokio::spawn(async move { q.run().await });
+        // The first transfer cannot finish. The next missing URL must still
+        // become ready, but neither a second transfer nor a third URL may start.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fetcher.resolved.lock().unwrap().len() < 2
+                || fetcher.started.load(Ordering::SeqCst) == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+        let mut pages = fetcher.resolved.lock().unwrap().clone();
+        pages.sort_unstable();
+        assert_eq!(pages, [0, 2]);
+        assert_eq!(fetcher.started.load(Ordering::SeqCst), 1);
+        cancel.store(cancel_queued, Ordering::Relaxed);
+        fetcher.release.add_permits(4);
+        let result = task.await.unwrap();
+        if cancel_queued {
+            assert_eq!(result, QueenResult::Cancelled { complete: 1 });
+            assert_eq!(fetcher.started.load(Ordering::SeqCst), 1);
+            assert_eq!(scan_completed_pages(&dir, 5), 1);
+        } else {
+            assert_eq!(result, QueenResult::Done { complete: 5 });
+            let mut pages = fetcher.resolved.lock().unwrap().clone();
+            pages.sort_unstable();
+            assert_eq!(pages, [0, 2, 3, 4]);
+        }
+        assert_eq!(
+            std::fs::read(dir.join("00000002.gif")).unwrap(),
+            b"GIF89a-existing"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lookahead_is_bounded_and_skips_completed_pages() {
+        gated_resume(false).await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_discards_prepared_url() {
+        gated_resume(true).await;
     }
 
     #[tokio::test]
@@ -473,7 +579,3 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
-
-
-
-

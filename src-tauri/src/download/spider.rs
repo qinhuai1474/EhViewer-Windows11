@@ -51,7 +51,8 @@ pub fn label_dir_name(label: &str) -> String {
 /// `<root>/<label>/<gid>-<sanitized title>`. Single entry point used by
 /// downloads, deletion, migration and relabelling.
 pub fn gallery_download_path(root: &Path, label: &str, gid: u64, title: &str) -> PathBuf {
-    root.join(label_dir_name(label)).join(gallery_dir_name(gid, title))
+    root.join(label_dir_name(label))
+        .join(gallery_dir_name(gid, title))
 }
 
 /// Page file name (1-based, zero padded to 8), e.g. `00000001.jpg`.
@@ -59,39 +60,47 @@ pub fn image_filename(index: u32, ext: &str) -> String {
     format!("{:08}.{}", index + 1, ext.trim_start_matches('.'))
 }
 
-/// Whether the image for `index` already exists on disk under `dir`.
-pub fn page_exists(dir: &Path, index: u32) -> bool {
-    IMAGE_EXTS
-        .iter()
-        .any(|e| dir.join(image_filename(index, e)).is_file())
+/// One directory snapshot for both progress and scheduling. Multiple image
+/// formats for one page count only once; partial writes have non-page names.
+pub(super) fn completed_pages(
+    dir: &Path,
+    total: u32,
+) -> std::io::Result<std::collections::HashSet<u32>> {
+    let mut pages = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((stem, ext)) = name.to_str().and_then(|n| n.split_once('.')) else {
+            continue;
+        };
+        if !IMAGE_EXTS.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+            continue;
+        }
+        let Ok(page) = stem.parse::<u32>() else {
+            continue;
+        };
+        if page == 0 || page > total || stem != format!("{page:08}") {
+            continue;
+        }
+        if entry.file_type()?.is_file() {
+            pages.insert(page - 1);
+        }
+    }
+    Ok(pages)
 }
 
-/// Counts pages `0..total` that already have a file on disk.
 pub fn scan_completed_pages(dir: &Path, total: u32) -> u32 {
-    let mut n = 0;
-    for i in 0..total {
-        if page_exists(dir, i) {
-            n += 1;
-        }
-    }
-    n
-}
-
-/// First page index with no file on disk, or `total` when all are present.
-pub fn first_missing_page(dir: &Path, total: u32) -> u32 {
-    for i in 0..total {
-        if !page_exists(dir, i) {
-            return i;
-        }
-    }
-    total
+    completed_pages(dir, total).map_or(0, |pages| pages.len() as u32)
 }
 
 /// Writes a downloaded page to disk (temp file + rename for atomicity).
 pub fn write_image(dir: &Path, index: u32, bytes: &[u8]) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let ext = detect_image_ext(bytes).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "downloaded payload is not a valid image")
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "downloaded payload is not a valid image",
+        )
     })?;
     let path = dir.join(image_filename(index, ext));
     let tmp = dir.join(format!(".tmp-{:08}", index));
@@ -236,7 +245,9 @@ mod tests {
         let p = gallery_download_path(Path::new("R"), "", 42, "Hello World!");
         assert_eq!(
             p,
-            Path::new("R").join(DEFAULT_LABEL_DIR).join("42-Hello World_")
+            Path::new("R")
+                .join(DEFAULT_LABEL_DIR)
+                .join("42-Hello World_")
         );
         let p = gallery_download_path(Path::new("R"), "Fav", 7, "Caf_");
         assert_eq!(p, Path::new("R").join("Fav").join("7-Caf_"));
@@ -260,7 +271,10 @@ mod tests {
         assert_eq!(read.gid, info.gid);
         assert_eq!(read.token, info.token);
         assert_eq!(read.pages, 80);
-        assert_eq!(read.p_tokens, vec![(0, "tok0".into()), (19, "tok19".into())]);
+        assert_eq!(
+            read.p_tokens,
+            vec![(0, "tok0".into()), (19, "tok19".into())]
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -271,9 +285,39 @@ mod tests {
         write_image(&dir, 0, &[0xFF, 0xD8, 0xFF, 0x00]).unwrap();
         write_image(&dir, 2, &b"GIF89a".to_vec()).unwrap();
         assert_eq!(scan_completed_pages(&dir, 4), 2);
-        assert_eq!(first_missing_page(&dir, 4), 1);
+        assert_eq!(
+            completed_pages(&dir, 4).unwrap(),
+            [0, 2].into_iter().collect()
+        );
         assert_eq!(image_filename(0, "bin"), "00000001.bin");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sparse_resume_ignores_duplicates_temporary_files_and_directories() {
+        let dir = std::env::temp_dir().join(format!("ehv-sparse-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for name in [
+            "00000001.jpg",
+            "00000001.PNG",
+            "00001000.WeBp",
+            "00000000.png",
+            "00001001.gif",
+            "00000002.jpg.tmp",
+            ".tmp-00000003",
+            "4.jpg",
+            "00000003.bin",
+        ] {
+            std::fs::write(dir.join(name), b"fixture").unwrap();
+        }
+        std::fs::create_dir(dir.join("00000005.bmp")).unwrap();
+        assert_eq!(
+            completed_pages(&dir, 1000).unwrap(),
+            [0, 999].into_iter().collect()
+        );
+        assert_eq!(scan_completed_pages(&dir, 0), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(completed_pages(&dir, 1000).is_err());
     }
 
     #[test]
