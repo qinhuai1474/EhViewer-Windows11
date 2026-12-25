@@ -108,43 +108,44 @@ async fn load_bytes(cache_dir: &Path, url: &str) -> Vec<u8> {
 /// Like [`load_bytes`] but reports download progress (`received`, `total`) while
 /// an uncached image streams in. `total == 0` means the server sent no
 /// Content-Length, so the caller should fall back to an indeterminate spinner.
-async fn load_bytes_with_progress<F>(cache_dir: &Path, url: &str, on_progress: &mut F) -> Vec<u8>
+async fn load_bytes_with_progress<F>(cache_dir: &Path, url: &str, on_progress: &mut F) -> crate::client::err::EhResult<Vec<u8>>
 where
     F: FnMut(u64, u64),
 {
     if !crate::client::url::is_allowed_image_url(url) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let key = cache_key(url);
     let ext = guess_ext(url);
     let file = cache_dir.join(format!("{key}.{ext}"));
     if file.exists() {
-        return std::fs::read(&file).unwrap_or_default();
+        return Ok(std::fs::read(&file).unwrap_or_default());
     }
     client::ensure_image_host(url).await;
     match client::get_bytes_with_progress(url, None, on_progress).await {
         Ok(bytes) => {
             let _ = std::fs::write(&file, &bytes);
             enforce_cache_cap(cache_dir);
-            bytes
+            Ok(bytes)
         }
-        Err(_) => Vec::new(),
+        Err(e) if e.restriction().is_some() => Err(e),
+        Err(_) => Ok(Vec::new()),
     }
 }
 
 /// Fetches an image with download progress and returns a `data:` URL. `on_progress`
 /// is called with `(received, total)` while the bytes stream in; `total` of 0
 /// means the length is unknown.
-pub async fn data_url_progress<F>(url: &str, mut on_progress: F) -> Result<String, String>
+pub async fn data_url_progress<F>(url: &str, mut on_progress: F) -> crate::client::err::EhResult<String>
 where
     F: FnMut(u64, u64),
 {
     if !crate::client::url::is_allowed_image_url(url) {
-        return Err("图片地址不在允许的站点列表内".to_string());
+        return Err(crate::client::err::EhError::Internal("图片地址不在允许的站点列表内".into()));
     }
-    let body = load_bytes_with_progress(&cache_dir(), url, &mut on_progress).await;
+    let body = load_bytes_with_progress(&cache_dir(), url, &mut on_progress).await?;
     if body.is_empty() {
-        return Err("图片获取失败（网络或已失效）".to_string());
+        return Err(crate::client::err::EhError::Network("图片获取失败（网络或已失效）".into()));
     }
     let ctype = content_type(guess_ext(url));
     let b64 = base64::engine::general_purpose::STANDARD.encode(body);

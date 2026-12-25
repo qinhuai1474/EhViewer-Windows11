@@ -52,6 +52,16 @@ struct AsyncState {
     retries: HashMap<u64, u32>,
 }
 
+impl AsyncState {
+    fn pause_queue(&mut self) -> Vec<u64> {
+        for cancel in self.cancels.values() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.retries.clear();
+        self.running.into_iter().chain(self.queue.drain(..)).collect()
+    }
+}
+
 /// Result of processing one gallery inside the queue loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GalleryOutcome {
@@ -105,6 +115,7 @@ impl DownloadManager {
         total: u32,
         url: String,
         thumb: String,
+        source: Option<crate::db::markers::Source>,
     ) -> Result<(), String> {
         let rec = DownloadRecord {
             gid,
@@ -121,16 +132,32 @@ impl DownloadManager {
             dir: String::new(),
             url,
         };
-        self.enqueue(gid, Some(rec)).await
+        self.enqueue(gid, Some(rec), source).await
+    }
+
+    pub(crate) async fn pause_restricted(&self, reason: &'static str) {
+        let mut st = self.state.lock().await;
+        if st.running.is_none() && st.queue.is_empty() { return; }
+        for id in st.pause_queue() {
+            if self.db.set_download_state(id, DownloadState::Paused.as_i32()).is_err() {
+                log::warn!("Failed to persist paused download state");
+            }
+        }
+        drop(st);
+        self.emit_changed();
+        let _ = self.handle.emit("download-restricted", reason);
     }
 
     pub async fn resume_download(&self, gid: u64) -> Result<(), String> {
-        self.enqueue(gid, None).await
+        self.enqueue(gid, None, None).await
     }
 
-    async fn enqueue(&self, gid: u64, new: Option<DownloadRecord>) -> Result<(), String> {
+    async fn enqueue(&self, gid: u64, new: Option<DownloadRecord>, source: Option<crate::db::markers::Source>) -> Result<(), String> {
         {
             let mut st = self.state.lock().await;
+            if crate::client::cooldown::active().is_some() {
+                return Err("访问暂停中，请等待倒计时结束后手动继续".into());
+            }
             if st.running == Some(gid) || st.queue.contains(&gid) {
                 return Ok(());
             }
@@ -139,6 +166,12 @@ impl DownloadManager {
                 self.db.upsert_download(&rec).map_err(|e| e.to_string())?;
             } else {
                 self.db.resume_download(gid).map_err(|e| e.to_string())?;
+            }
+            if let Some(src) = source {
+                let settings = self.settings.lock().unwrap();
+                if settings.auto_mark_downloads {
+                    self.db.track_source(settings.site, gid, src).map_err(|_| "无法保存标记来源")?;
+                }
             }
             st.queue.push_back(gid);
         }
@@ -540,6 +573,7 @@ impl DownloadManager {
             fetch,
             cancel,
         )
+        .with_lookahead(self.settings.lock().unwrap().download_lookahead)
         .on_page(move |complete, total| {
             let _ = db.set_download_progress(gid, complete);
             // Per-page progress is delivered via the lightweight event only;
@@ -564,7 +598,11 @@ impl DownloadManager {
                 };
                 let _ = info.write(&dir.join(SPIDER_INFO_FILENAME));
                 let _ = self.db.set_download_progress(gid, complete);
-                let _ = self.db.set_download_state(gid, DownloadState::Finish.as_i32());
+                let mark = self.settings.lock().unwrap().auto_mark_downloads;
+                if self.db.finish_and_mark(gid, mark).is_err() {
+                    log::warn!("Failed to update search marker");
+                    let _ = self.db.set_download_state(gid, DownloadState::Finish.as_i32());
+                }
                 let archive_on_finish = self
                     .db
                     .get_download(gid)
@@ -577,6 +615,11 @@ impl DownloadManager {
                     }
                 }
                 GalleryOutcome::Done
+            }
+            QueenResult::Restricted { complete, reason } => {
+                let _ = self.db.set_download_progress(gid, complete);
+                self.pause_restricted(reason).await;
+                GalleryOutcome::Cancelled
             }
             QueenResult::Cancelled { complete } => {
                 let _ = self.db.set_download_progress(gid, complete);
@@ -626,6 +669,10 @@ impl DownloadManager {
             if complete < rec.total {
                 let mut q = self.state.lock().await;
                 if !matches!(self.db.get_download(rec.gid), Ok(Some(r)) if r.state == rec.state) {
+                    continue;
+                }
+                if crate::client::cooldown::active().is_some() {
+                    let _ = self.db.set_download_state(rec.gid, DownloadState::Paused.as_i32());
                     continue;
                 }
                 let _ = self.db.set_download_state(rec.gid, DownloadState::Wait.as_i32());
@@ -832,6 +879,22 @@ fn relocate_gallery_dir(db: &Db, gid: u64, old: &Path, new: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restriction_stops_active_and_waiting_jobs_but_keeps_pending_moves() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut state = AsyncState {
+            queue: VecDeque::from([2, 3]),
+            running: Some(1),
+            cancels: HashMap::from([(1, cancel.clone())]),
+            pending_moves: HashMap::from([(1, PathBuf::from("sample"))]),
+            retries: HashMap::from([(2, 1)]),
+        };
+        assert_eq!(state.pause_queue(), [1, 2, 3]);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(state.retries.is_empty() && state.queue.is_empty());
+        assert!(state.pending_moves.contains_key(&1));
+    }
 
     #[test]
     fn gallery_retry_gates_on_max_retries() {

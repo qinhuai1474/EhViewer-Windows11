@@ -3,7 +3,8 @@ import { browserKey } from "../lib/session";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { GalleryItem, GalleryListResult } from "../types";
 import { AS_SNAME, AS_STAGS, MODE_NORMAL, MODE_WHATS_HOT } from "../types";
-import { buildListUrl, downloadList, getGalleryList, onDownloadChanged } from "../lib/api";
+import { invoke } from "@tauri-apps/api/core";
+import { settingsGet, buildListUrl, downloadList, getGalleryList, onDownloadChanged } from "../lib/api";
 import { GalleryGrid } from "./GalleryGrid";
 import { Pagination } from "./Pagination";
 import "./browser.css";
@@ -35,6 +36,7 @@ interface Props {
 // of clearing the search bar and reloading from page 0.
 interface SavedState {
   keyword: string;
+  resultKeyword: string;
   excluded: number[];
   minRating: number;
   pageFrom: string;
@@ -58,8 +60,20 @@ function loadHistory(): string[] {
   }
 }
 
-function saveHistory(history: string[]) {
+const IDS_KEY = HISTORY_KEY + ".ids";
+
+function loadIds(history: string[]) {
+  let ids: unknown;
+  try { ids = JSON.parse(localStorage.getItem(IDS_KEY) ?? "[]"); } catch { /* regenerate */ }
+  return new Map(history.map((h, i) => {
+    const id = Array.isArray(ids) && ids.length === history.length ? ids[i] : null;
+    return [h, typeof id === "string" ? id : crypto.randomUUID()] as const;
+  }));
+}
+
+function saveHistory(history: string[], ids: Map<string, string>) {
   try {
+    localStorage.setItem(IDS_KEY, JSON.stringify(history.map(h => ids.get(h))));
     localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
   } catch {
     /* storage unavailable or full — ignore */
@@ -86,6 +100,7 @@ export function GalleryBrowser({ showSearch, onOpen }: Props) {
   // though React has already swapped the detail view in by cleanup time.
   const scrollRef = useRef(0);
 
+  const [resultKeyword, setResultKeyword] = useState(saved?.resultKeyword ?? "");
   const [keyword, setKeyword] = useState(saved?.keyword ?? "");
   const [excluded, setExcluded] = useState<Set<number>>(
     () => new Set(saved?.excluded ?? []),
@@ -130,6 +145,7 @@ export function GalleryBrowser({ showSearch, onOpen }: Props) {
         };
         const url = await buildListUrl(params);
         const result = await getGalleryList(url);
+        setResultKeyword(params.keyword ?? "");
         setData(result);
         setPage(targetPage);
       } catch (e) {
@@ -223,7 +239,7 @@ export function GalleryBrowser({ showSearch, onOpen }: Props) {
   useEffect(() => {
     return () => {
       SAVED[cacheKey] = {
-        keyword,
+        keyword, resultKeyword,
         excluded: [...excluded],
         minRating,
         pageFrom,
@@ -233,30 +249,52 @@ export function GalleryBrowser({ showSearch, onOpen }: Props) {
         scrollTop: scrollRef.current,
       };
     };
-  }, [cacheKey, keyword, excluded, minRating, pageFrom, pageTo, page, data]);
+  }, [cacheKey, keyword, resultKeyword, excluded, minRating, pageFrom, pageTo, page, data]);
 
+  const [ids] = useState(() => loadIds(history));
+  const [auto, setAuto] = useState(false);
+  const [marks, setMarks] = useState<Record<string, number>>({});
+  const activeId = ids.get(resultKeyword);
+  const mark = activeId && auto ? marks[activeId] : undefined;
+  const revision = useRef(0);
+
+  useEffect(() => {
+    if (showSearch) settingsGet().then(s => setAuto(s.auto_mark_downloads)).catch(() => {});
+  }, [showSearch]);
+
+  useEffect(() => { if (auto) saveHistory(history, ids); }, [auto, history, ids]);
+
+  const syncMarkers = useCallback((toggle?: [string, boolean], remove?: string[]) => {
+    const request = ++revision.current;
+    invoke<Record<string, number>>("search_markers", {
+      site, id: activeId ?? null, items: activeId ? data?.items.map(it => [it.gid, it.posted]) ?? [] : [],
+      toggle: toggle ?? null, remove: remove ?? null,
+    }).then(next => {
+      if (request === revision.current) setMarks(next);
+    }).catch(() => setError("无法更新下载标记"));
+  }, [site, activeId, data]);
+
+  useEffect(() => {
+    if (auto) {
+      syncMarkers();
+    }
+  }, [auto, history, ids, syncMarkers, downloaded]);
+
+  const replaceHistory = (next: string[]) => {
+    const removed = history.filter(h => !next.includes(h));
+    const keys = removed.map(h => ids.get(h)!);
+    removed.forEach(h => ids.delete(h));
+    for (const h of next) if (!ids.has(h)) ids.set(h, crypto.randomUUID());
+    saveHistory(next, ids);
+    setHistory(next);
+    if (keys.length) syncMarkers(undefined, keys);
+  };
   const addHistory = (kw: string) => {
     const k = kw.trim();
-    if (!k) return;
-    setHistory((prev) => {
-      const next = [k, ...prev.filter((x) => x !== k)].slice(0, HISTORY_MAX);
-      saveHistory(next);
-      return next;
-    });
+    if (k) replaceHistory([k, ...history.filter(x => x !== k)].slice(0, HISTORY_MAX));
   };
-
-  const clearHistory = () => {
-    setHistory([]);
-    saveHistory([]);
-  };
-
-  const removeHistory = (entry: string) => {
-    setHistory((prev) => {
-      const next = prev.filter((x) => x !== entry);
-      saveHistory(next);
-      return next;
-    });
-  };
+  const clearHistory = () => replaceHistory([]);
+  const removeHistory = (entry: string) => replaceHistory(history.filter(h => h !== entry));
 
   const applyHistory = (k: string) => {
     restoreModeRef.current = false;
@@ -329,6 +367,11 @@ export function GalleryBrowser({ showSearch, onOpen }: Props) {
                       >
                         {h}
                       </button>
+                      {auto && (
+                        <input type="checkbox" title="自动标记" aria-label={`自动标记 ${h}`}
+                          checked={marks[ids.get(h)!] !== undefined}
+                          onChange={e => syncMarkers([ids.get(h)!, e.target.checked])} />
+                      )}
                       <button
                         type="button"
                         className="history-remove"
@@ -398,7 +441,9 @@ export function GalleryBrowser({ showSearch, onOpen }: Props) {
         <div className="state">没有结果</div>
       ) : (
         <>
-          <GalleryGrid items={data.items} onOpen={(it) => onOpen?.(it)} downloadedGids={downloaded} />
+          <GalleryGrid items={activeId && mark !== undefined ? data.items.map(it => ({
+            ...it, marked: mark === it.gid, markerSource: { id: activeId, posted: it.posted },
+          })) : data.items} onOpen={(it) => onOpen?.(it)} downloadedGids={downloaded} />
           <Pagination nav={data.nav} page={page} onPage={load} onHref={gotoHref} />
         </>
       )}

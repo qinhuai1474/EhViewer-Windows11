@@ -12,7 +12,7 @@ pub(crate) fn sel(css: &'static str) -> &'static Selector {
     static CACHE: OnceLock<Vec<(&'static str, Selector)>> = OnceLock::new();
     CACHE
         .get_or_init(|| {
-            const SELS: [&str; 17] = [
+            const SELS: [&str; 19] = [
                 "div.itg",
                 "div.ptt",
                 "div.searchnav",
@@ -27,6 +27,8 @@ pub(crate) fn sel(css: &'static str) -> &'static Selector {
                 "img",
                 "div.ir",
                 "[class~=\"glhide\"]",
+                "[id^=posted_]",
+                "div.gl1e",
                 "div.gl3e",
                 "div.gl3t",
                 "tr",
@@ -198,7 +200,7 @@ fn parse_row(row: &ElementRef) -> Option<GalleryInfo> {
     }
 
     // Posted + favorite slot color
-    let posted = row.child_elements().find(|e| e.value().id().map(|i| i == format!("posted_{}", gi.gid)).unwrap_or(false));
+    let posted = row.select(sel("[id^=posted_]")).find(|e| e.value().id() == Some(format!("posted_{}", gi.gid).as_str()));
     if let Some(p) = posted {
         gi.posted = element_text(&p);
         gi.favorite_slot = parse_favorite_slot(p.value().attr("style").unwrap_or(""));
@@ -472,6 +474,7 @@ mod tests {
         let result = parse(FIXTURE).unwrap();
         assert_eq!(result.items.len(), 1);
         let item = &result.items[0];
+        assert_eq!(item.posted, "20 June 2020 10:00");
         assert_eq!(item.gid, 123456);
         assert_eq!(item.token, "abcdefabcdef");
         assert_eq!(item.title, "Sample Gallery Title");

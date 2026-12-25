@@ -1,6 +1,8 @@
 export type PageRoute = "home" | "popular" | "downloads" | "settings";
 
 export interface GalleryItem {
+  markerSource?: { id: string; posted: string };
+  marked?: boolean;
   gid: number;
   token: string;
   title: string;

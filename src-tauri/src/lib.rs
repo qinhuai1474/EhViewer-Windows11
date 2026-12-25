@@ -41,6 +41,16 @@ fn app_meta() -> serde_json::Value {
 /// TCP / HTTPS probe) so connectivity trouble like "error sending request for
 /// url (https://e-hentai.org/popular)" can be traced to its real cause.
 #[tauri::command]
+async fn recheck_site() -> Result<(), String> {
+    client::cooldown::recheck().await.map_err(str::to_owned)
+}
+
+#[tauri::command]
+fn site_cooldown() -> Option<client::cooldown::Cooldown> {
+    client::cooldown::active()
+}
+
+#[tauri::command]
 async fn network_diag() -> client::diag::NetDiag {
     client::diag::run().await
 }
@@ -56,44 +66,54 @@ async fn get_gallery_list(url: String) -> Result<client::data::GalleryListResult
         .map_err(|e| e.to_string())
 }
 
+async fn page_result<T>(
+    manager: &DownloadManager,
+    result: client::err::EhResult<T>,
+) -> Result<T, String> {
+    if let Err(error) = &result {
+        if let Some(reason) = error.restriction() {
+            manager.pause_restricted(reason).await;
+            return Err(format!("访问受限：{error}"));
+        }
+    }
+    result.map_err(|error| error.to_string())
+}
+
 /// Fetches gallery detail metadata.
 #[tauri::command]
 async fn get_gallery_detail(
+    manager: tauri::State<'_, Arc<DownloadManager>>,
     site: u8,
     gid: u64,
     token: String,
     index: u32,
 ) -> Result<client::data::GalleryDetail, String> {
-    client::engine::get_gallery_detail(site, gid, &token, index)
-        .await
-        .map_err(|e| e.to_string())
+    page_result(manager.inner(), client::engine::get_gallery_detail(site, gid, &token, index).await).await
 }
 
 /// Fetches a preview thumbnail set page.
 #[tauri::command]
 async fn get_preview_set(
+    manager: tauri::State<'_, Arc<DownloadManager>>,
     site: u8,
     gid: u64,
     token: String,
     index: u32,
 ) -> Result<Vec<client::data::PreviewItem>, String> {
-    client::engine::get_preview_set(site, gid, &token, index)
-        .await
-        .map_err(|e| e.to_string())
+    page_result(manager.inner(), client::engine::get_preview_set(site, gid, &token, index).await).await
 }
 
 /// Fetches one online reading page image.
 #[tauri::command]
 async fn get_online_page(
+    manager: tauri::State<'_, Arc<DownloadManager>>,
     site: u8,
     gid: u64,
     token: String,
     index: u32,
     p_token: String,
 ) -> Result<client::data::OnlinePage, String> {
-    client::engine::get_online_page(site, gid, &token, index, &p_token)
-        .await
-        .map_err(|e| e.to_string())
+    page_result(manager.inner(), client::engine::get_online_page(site, gid, &token, index, &p_token).await).await
 }
 
 /// Bulk gallery metadata via the gdata API.
@@ -174,13 +194,15 @@ struct ImageProgress {
 /// disk cache, so hot images resolve instantly without intermediate events.
 #[tauri::command]
 async fn fetch_image_progress(
+    manager: tauri::State<'_, Arc<DownloadManager>>,
     url: String,
     on_event: Channel<ImageProgress>,
 ) -> Result<String, String> {
-    ehimg::data_url_progress(&url, |received, total| {
+    let result = ehimg::data_url_progress(&url, |received, total| {
         let _ = on_event.send(ImageProgress { received, total });
     })
-    .await
+    .await;
+    page_result(manager.inner(), result).await
 }
 
 // ----- download commands -----
@@ -199,9 +221,10 @@ async fn download_start(
     total: u32,
     url: String,
     thumb: String,
+    source: Option<db::markers::Source>,
 ) -> Result<(), String> {
     let m = app.state::<Arc<DownloadManager>>();
-    m.start_download(gid, token, title, label, artist, language, group, total, url, thumb)
+    m.start_download(gid, token, title, label, artist, language, group, total, url, thumb, source)
         .await
 }
 
@@ -494,6 +517,8 @@ fn set_setting_field(s: &mut settings::Settings, key: &str, value: &serde_json::
         "reading_start_position" => s.reading_start_position = str_v.unwrap_or_else(|| s.reading_start_position.clone()),
         "reading_vertical_preload" => s.reading_vertical_preload = (value.as_u64().unwrap_or(20) as u32).min(20),
         "download_dir" => s.download_dir = some_str,
+        "auto_mark_downloads" => s.auto_mark_downloads = value.as_bool().unwrap_or(false),
+        "download_lookahead" => s.download_lookahead = value.as_bool().unwrap_or(false),
         "download_threads" => s.download_threads = value.as_u64().unwrap_or(1) as u32,
         "download_always_original" => s.download_always_original = value.as_bool().unwrap_or(false),
         "download_list_page_size" => {
@@ -628,6 +653,16 @@ pub fn run() {
                 settings.clone(),
                 app.handle().clone(),
             ));
+            let weak = Arc::downgrade(&manager);
+            let handle = app.handle().clone();
+            client::cooldown::init(config_dir.join("site-cooldown.json"), move |state| {
+                let _ = handle.emit("site-cooldown", state);
+                if let Some(manager) = weak.upgrade() {
+                    tauri::async_runtime::spawn(async move {
+                        manager.pause_restricted("站点暂时限制访问").await;
+                    });
+                }
+            });
             let manager_clone = manager.clone();
             manager_clone.start();
 
@@ -702,6 +737,7 @@ pub fn run() {
             build_list_url,
             save_reading_progress,
             get_reading_progress,
+            db::markers::search_markers,
             download_start,
             download_resume,
             download_stop,
@@ -717,6 +753,8 @@ pub fn run() {
             preview_import,
             import_data,
             import_tag_translation,
+            recheck_site,
+            site_cooldown,
             network_diag
         ])
         .run(tauri::generate_context!())
@@ -797,6 +835,9 @@ mod tests {
     #[test]
     fn download_page_and_archive_settings_are_wired() {
         let mut s = settings::Settings::default();
+        assert!(!s.download_lookahead);
+        set_setting_field(&mut s, "download_lookahead", &serde_json::json!(true)).unwrap();
+        assert!(s.download_lookahead);
         set_setting_field(&mut s, "download_list_page_size", &serde_json::json!(0)).unwrap();
         assert_eq!(s.download_list_page_size, 1);
         set_setting_field(

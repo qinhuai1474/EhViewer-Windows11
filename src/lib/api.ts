@@ -119,9 +119,10 @@ export function downloadStart(
   total: number,
   url: string,
   thumb: string,
+  source?: { id: string; posted: string },
 ): Promise<void> {
   if (isMock()) return mockToggle(gid, title, "downloading", thumb);
-  return invoke("download_start", { gid, token, title, label, artist, language, group, total, url, thumb });
+  return invoke("download_start", { gid, token, title, label, artist, language, group, total, url, thumb, source });
 }
 
 export type RenameStatus = "renamed" | "skipped" | "failed";
@@ -313,7 +314,9 @@ export function fixtureSettings(): AppSettings {
     reading_start_position: "resume",
     reading_vertical_preload: 20,
     download_dir: null,
+    auto_mark_downloads: false,
     download_threads: 3,
+    download_lookahead: false,
     download_always_original: false,
     download_list_page_size: 9,
     download_show_thumb: false,

@@ -52,6 +52,8 @@ pub struct Settings {
     /// Download directory override.
     pub download_dir: Option<String>,
     pub download_threads: u32,
+    pub auto_mark_downloads: bool,
+    pub download_lookahead: bool,
     /// Always fetch the original (full-size) image rather than the auto-scaled one.
     pub download_always_original: bool,
     /// Downloads page size.
@@ -78,7 +80,7 @@ pub struct Settings {
     pub hosts_override: String,
     /// Per-request timeout in seconds.
     pub timeout_secs: u64,
-    /// Download retry count for transient failures (509 / timeout).
+    /// Download retry count for transient failures (e.g. timeout).
     pub max_retries: u32,
     /// `ehimg://` disk cache size hint in MB (documented; enforced on the backend).
     pub image_cache_size_mb: u32,
@@ -117,6 +119,8 @@ impl Default for Settings {
             reading_vertical_preload: 20,
             download_dir: None,
             download_threads: 3,
+            auto_mark_downloads: false,
+            download_lookahead: false,
             download_always_original: false,
             download_list_page_size: 9,
             download_show_thumb: false,

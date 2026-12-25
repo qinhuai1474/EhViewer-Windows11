@@ -204,3 +204,21 @@
 .gcard-dl--queued:hover {
   background: #b3373a;
 }
+
+.gcard.gcard-marked {
+  border-color: #ffab47;
+  box-shadow: 0 0 0 2px #ffab47;
+}
+.gcard-marker {
+  position: absolute;
+  bottom: 6px;
+  left: 6px;
+  z-index: 1;
+  background: #ffab47;
+  color: #281803;
+  padding: 2px 5px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: bold;
+  pointer-events: none;
+}

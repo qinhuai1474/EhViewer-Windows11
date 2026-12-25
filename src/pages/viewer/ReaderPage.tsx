@@ -121,6 +121,11 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
   const drag = useRef<{ x: number; y: number; sl: number; st: number } | null>(null);
   const clickStart = useRef<{ x: number; y: number } | null>(null);
   const scrollRaf = useRef<number | null>(null);
+  const restricted = useRef("");
+  const noteRestriction = (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.startsWith("访问受限：")) restricted.current = message;
+  };
   const pendingRef = useRef(new Set<number>());
   const loadedRef = useRef<Set<number>>(new Set());
   const failedRef = useRef<Set<number>>(new Set());
@@ -215,16 +220,19 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
         let done = false;
         // Automatic retry: attempt up to MAX_RETRY times per page; on the final
         // attempt fall back to the original full-res link when it is available.
-        for (let attempt = 0; attempt < MAX_RETRY && !done; attempt++) {
+        for (let attempt = 0; attempt < MAX_RETRY && !done && !restricted.current; attempt++) {
           attemptRef.current[i] = (attemptRef.current[i] ?? 0) + 1;
           let page: { imageUrl: string; originImageUrl?: string | null } | null = null;
           try {
-            page = await getOnlinePage(site, item.gid, item.token, i, attempt === 0 ? await tokenFor(i) : "");
-          } catch {
+            const token = attempt === 0 ? await tokenFor(i) : "";
+            if (restricted.current) break;
+            page = await getOnlinePage(site, item.gid, item.token, i, token);
+          } catch (error) {
+            noteRestriction(error);
             page = null;
           }
           const url = page?.imageUrl;
-          if (!url) continue;
+          if (!url || restricted.current) continue;
           const target = attempt === MAX_RETRY - 1 && page?.originImageUrl ? page.originImageUrl : url;
           try {
             const src = await remoteImage(target, (p) =>
@@ -242,7 +250,8 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
               setImages((prev) => (prev[i] ? prev : { ...prev, [i]: src }));
               done = true;
             }
-          } catch {
+          } catch (error) {
+            noteRestriction(error);
             setProgress((prev) => {
               if (!(i in prev)) return prev;
               const next = { ...prev };
@@ -263,6 +272,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
   );
 
   const retry = useCallback(() => {
+    restricted.current = "";
     failedRef.current.clear();
     setFailed(new Set());
     setProgress({});
@@ -480,6 +490,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
   const onPointerDown = useCallback((e: React.PointerEvent) => {
     const el = listRef.current;
     if (!el) return;
+    if (e.target instanceof Element && e.target.closest("button")) return;
     if (e.buttons === 1) {
       clickStart.current = { x: e.clientX, y: e.clientY };
       drag.current = { x: e.clientX, y: e.clientY, sl: el.scrollLeft, st: el.scrollTop };
@@ -797,7 +808,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
           <img src={contentImg} alt={`第 ${displayIndex + 1} 页`} className="reader-img" style={{ ...imgStyleFor(zoom), ...adjStyleFor(adjMap[displayIndex]) }} />
         ) : failed.has(index) ? (
           <div className="reader-fail">
-            <p>图片加载失败（该页可能受限或网络异常）</p>
+            <p>{restricted.current || "图片加载失败（该页可能受限或网络异常）"}</p>
             <button onClick={retry}>重试</button>
           </div>
         ) : (

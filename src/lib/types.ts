@@ -90,7 +90,9 @@ export interface AppSettings {
   reading_start_position: string;
   reading_vertical_preload: number;
   download_dir: string | null;
+  auto_mark_downloads: boolean;
   download_threads: number;
+  download_lookahead: boolean;
   download_always_original: boolean;
   download_list_page_size: number;
   download_show_thumb: boolean;

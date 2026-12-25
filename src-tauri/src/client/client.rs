@@ -21,7 +21,7 @@ static SITE: AtomicU8 = AtomicU8::new(0);
 /// Mutable extra cookie pairs sent on every request (uconfig, session).
 static EXTRA_COOKIES: OnceLock<std::sync::RwLock<Vec<(String, String)>>> = OnceLock::new();
 
-/// Max automatic retries for transient list/detail GET failures (509/network).
+/// Max automatic retries for transient list/detail GET failures (network).
 static MAX_RETRIES: OnceLock<std::sync::RwLock<u32>> = OnceLock::new();
 
 /// Sets the retry count (mirrors `Settings.max_retries`); applied on settings change.
@@ -134,7 +134,13 @@ static CLIENT: OnceLock<Mutex<Option<Arc<reqwest::Client>>>> = OnceLock::new();
 /// lazily on the next request (making settings changes take effect immediately).
 /// Read-only snapshot of the current proxy address (used by diagnostics).
 pub fn proxy_url() -> Option<String> {
-    PROXY.get().and_then(|l| l.read().unwrap().1.clone())
+    let (kind, addr) = PROXY.get()?.read().unwrap().clone();
+    match kind {
+        1 => system_proxy(),
+        2 => addr.map(|s| proxy_http(&s)),
+        3 => addr.map(|s| proxy_socks(&s)),
+        _ => None,
+    }
 }
 
 pub fn apply_proxy(ty: u8, addr: Option<String>) {
@@ -310,56 +316,85 @@ fn backoff_delay(attempt: u64) -> std::time::Duration {
     std::time::Duration::from_millis(low + offset)
 }
 
-/// Converts an HTTP status into an Err for the transient codes we retry.
-fn check_status(status: reqwest::StatusCode) -> EhResult<()> {
-    match status.as_u16() {
-        509 => Err(EhError::BandwidthExceeded),
-        429 | 502 | 503 | 504 => Err(EhError::Network(format!(
-            "server returned HTTP {}",
-            status.as_u16()
-        ))),
-        _ => Ok(()),
+use super::cooldown;
+
+/// A user-initiated check must not reuse a connection from the old network.
+pub(super) async fn check_current_home() -> Result<(u16, String), &'static str> {
+    let url = super::url::host(site());
+    if !super::url::is_allowed_url(&url) {
+        return Err("当前站点无法验证");
     }
+    let fresh = build_client().await.map_err(|_| "请检查网络配置")?;
+    let response = fresh.get(&url).headers(build_headers(&url, &url))
+        .send().await.map_err(|_| "连接失败，请检查网络")?;
+    let code = response.status().as_u16();
+    let body = response.text().await.map_err(|_| "无法读取首页")?;
+    Ok((code, body))
+}
+
+async fn checked_response(request: reqwest::RequestBuilder) -> EhResult<reqwest::Response> {
+    cooldown::permit().await?;
+    let response = request.send().await.map_err(|e| EhError::Network(e.without_url().to_string()))?;
+    if let Some(error) = EhError::status(response.status().as_u16()) {
+        if matches!(error, EhError::Denied(_) | EhError::Limited | EhError::BandwidthExceeded) {
+            if let Ok(body) = response.text().await {
+                if let Some(ban) = cooldown::ban(&body) {
+                    cooldown::observe(&ban);
+                    return Err(ban);
+                }
+            }
+        }
+        return Err(error);
+    }
+    Ok(response)
+}
+
+fn check_image_response(bytes: &[u8]) -> EhResult<()> {
+    if let Ok(body) = std::str::from_utf8(&bytes[..bytes.len().min(32768)]) {
+        if let Some(err) = EhError::classify(body) {
+            cooldown::observe(&err);
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 /// GET a URL and return its body as text, classifying known EH errors. Transient
-/// failures (509 / network) are retried a few times with jittered backoff so a
+/// failures (network) are retried a few times with jittered backoff so a
 /// bandwidth hiccup doesn't immediately fail list/detail loads.
 pub async fn get_text(url: &str, referer: Option<&str>) -> EhResult<String> {
-    let max = max_retries();
-    let mut attempt = 0u32;
-    loop {
-        match get_text_once(url, referer).await {
-            Ok(body) => return Ok(body),
-            Err(e) if e.is_transient() && attempt < max => {
-                attempt += 1;
-                // Escalate DNS resolution (DoH + system DNS) and force a fresh
-                // client build so a stale/blocked pinned IP doesn't keep failing.
-                dns::set_allow_network_resolve(true);
-                invalidate_client();
-                tokio::time::sleep(backoff_delay(attempt as u64)).await;
+    cooldown::interruptible(async {
+        let max = max_retries();
+        let mut attempt = 0u32;
+        loop {
+            match get_text_once(url, referer).await {
+                Ok(body) => return Ok(body),
+                Err(e) if e.is_transient() && attempt < max => {
+                    attempt += 1;
+                    // Escalate DNS resolution (DoH + system DNS) and force a fresh
+                    // client build so a stale/blocked pinned IP doesn't keep failing.
+                    dns::set_allow_network_resolve(true);
+                    invalidate_client();
+                    tokio::time::sleep(backoff_delay(attempt as u64)).await;
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         }
-    }
+    }).await
 }
 
 async fn get_text_once(url: &str, referer: Option<&str>) -> EhResult<String> {
     let headers = build_headers(url, referer.map(str::to_owned).unwrap_or_else(default_referer).as_str());
-    let resp = client().await
+    let resp = checked_response(client().await
         .get(url)
-        .headers(headers)
-        .send()
-        .await
-        .map_err(|e| EhError::Network(e.to_string()))?;
-    let status = resp.status();
+        .headers(headers)).await?;
     let body = resp
         .text()
         .await
         .map_err(|e| EhError::Network(e.to_string()))?;
 
-    check_status(status)?;
     if let Some(err) = EhError::classify(&body) {
+        cooldown::observe(&err);
         return Err(err);
     }
     Ok(body)
@@ -370,6 +405,7 @@ async fn get_text_once(url: &str, referer: Option<&str>) -> EhResult<String> {
 /// fetch does not fall through to a possibly-poisoned system resolver. No-op for
 /// the EH site family (already pinned) and for untrusted hosts.
 pub async fn ensure_image_host(url: &str) {
+    if cooldown::active().is_some() { return; }
     let Some(host) = super::url::url_host(url) else {
         return;
     };
@@ -391,34 +427,32 @@ pub async fn ensure_image_host(url: &str) {
 /// network failures (Cloudflare resets, etc.) are retried so a single hiccup
 /// doesn't break thumbnails/images.
 pub async fn get_bytes(url: &str, referer: Option<&str>) -> EhResult<Vec<u8>> {
-    let max = max_retries();
-    let mut attempt = 0u32;
-    loop {
-        match get_bytes_once(url, referer).await {
-            Ok(bytes) => return Ok(bytes),
-            Err(e) if e.is_transient() && attempt < max => {
-                attempt += 1;
-                tokio::time::sleep(backoff_delay(attempt as u64)).await;
+    cooldown::interruptible(async {
+        let max = max_retries();
+        let mut attempt = 0u32;
+        loop {
+            match get_bytes_once(url, referer).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) if e.is_transient() && attempt < max => {
+                    attempt += 1;
+                    tokio::time::sleep(backoff_delay(attempt as u64)).await;
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         }
-    }
+    }).await
 }
 
 async fn get_bytes_once(url: &str, referer: Option<&str>) -> EhResult<Vec<u8>> {
     let headers = build_headers(url, referer.map(str::to_owned).unwrap_or_else(default_referer).as_str());
-    let resp = client().await
+    let resp = checked_response(client().await
         .get(url)
-        .headers(headers)
-        .send()
-        .await
-        .map_err(|e| EhError::Network(e.to_string()))?;
-    let status = resp.status();
-    check_status(status)?;
+        .headers(headers)).await?;
     let bytes = resp
         .bytes()
         .await
         .map_err(|e| EhError::Network(e.to_string()))?;
+    check_image_response(&bytes)?;
     Ok(bytes.to_vec())
 }
 
@@ -434,18 +468,20 @@ pub async fn get_bytes_with_progress<F>(
 where
     F: FnMut(u64, u64),
 {
-    let max = max_retries();
-    let mut attempt = 0u32;
-    loop {
-        match get_bytes_once_with_progress(url, referer, &mut on_progress).await {
-            Ok(bytes) => return Ok(bytes),
-            Err(e) if e.is_transient() && attempt < max => {
-                attempt += 1;
-                tokio::time::sleep(backoff_delay(attempt as u64)).await;
+    cooldown::interruptible(async {
+        let max = max_retries();
+        let mut attempt = 0u32;
+        loop {
+            match get_bytes_once_with_progress(url, referer, &mut on_progress).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) if e.is_transient() && attempt < max => {
+                    attempt += 1;
+                    tokio::time::sleep(backoff_delay(attempt as u64)).await;
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         }
-    }
+    }).await
 }
 
 async fn get_bytes_once_with_progress<F>(
@@ -457,14 +493,9 @@ where
     F: FnMut(u64, u64),
 {
     let headers = build_headers(url, referer.map(str::to_owned).unwrap_or_else(default_referer).as_str());
-    let resp = client().await
+    let resp = checked_response(client().await
         .get(url)
-        .headers(headers)
-        .send()
-        .await
-        .map_err(|e| EhError::Network(e.to_string()))?;
-    let status = resp.status();
-    check_status(status)?;
+        .headers(headers)).await?;
     let total = resp.content_length().unwrap_or(0);
     let mut received = 0u64;
     let mut bytes = Vec::new();
@@ -477,29 +508,28 @@ where
             on_progress(received, total);
         }
     }
+    check_image_response(&bytes)?;
     Ok(bytes)
 }
 
 /// POST a JSON body (e.g. `api.php` gdata/showpage) to `url` and return text.
 pub async fn post_json(url: &str, body: &serde_json::Value) -> EhResult<String> {
-    let headers = build_headers(url, &default_referer());
-    let resp = client().await
-        .post(url)
-        .headers(headers)
-        .json(body)
-        .send()
-        .await
-        .map_err(|e| EhError::Network(e.to_string()))?;
-    let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| EhError::Network(e.to_string()))?;
-    check_status(status)?;
-    if let Some(err) = EhError::classify(&text) {
-        return Err(err);
-    }
-    Ok(text)
+    cooldown::interruptible(async {
+        let headers = build_headers(url, &default_referer());
+        let resp = checked_response(client().await
+            .post(url)
+            .headers(headers)
+            .json(body)).await?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| EhError::Network(e.to_string()))?;
+        if let Some(err) = EhError::classify(&text) {
+            cooldown::observe(&err);
+            return Err(err);
+        }
+        Ok(text)
+    }).await
 }
 
 

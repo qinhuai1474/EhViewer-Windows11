@@ -109,6 +109,8 @@ impl DownloadState {
     }
 }
 
+pub mod markers;
+
 pub struct Db {
     conn: Mutex<Connection>,
 }
@@ -146,6 +148,7 @@ impl Db {
             );
             "#,
         )?;
+        markers::init(&conn)?;
         // Idempotent migration for databases created before the rename metadata
         // columns existed (older installs keep their `downloads` table shape).
         for (col, decl) in [

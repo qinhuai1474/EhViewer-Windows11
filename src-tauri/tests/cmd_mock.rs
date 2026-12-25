@@ -137,14 +137,27 @@ fn serve_seq(responses: Vec<(u16, &'static str)>) -> String {
 }
 
 #[test]
-fn get_text_retries_on_509_then_succeeds() {
+fn get_text_retries_on_503_then_succeeds() {
     use ehviewer_windows11_lib::client::client;
     client::set_max_retries(2);
-    let addr = serve_seq(vec![(509, "bandwidth-limit"), (200, "hello-body")]);
+    let addr = serve_seq(vec![(503, "unavailable"), (200, "hello-body")]);
     let rt = tokio::runtime::Runtime::new().unwrap();
     let body = rt
         .block_on(async { client::get_text(&addr, None).await })
-        .expect("transient 509 should be retried to success");
+        .expect("transient 503 should be retried to success");
     assert_eq!(body, "hello-body");
     client::set_max_retries(3);
+}
+
+#[test]
+fn explicit_limits_are_not_retried_or_sent_to_the_parser() {
+    use ehviewer_windows11_lib::client::client;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for (status, body, expected) in [(403, "private", "403"), (429, "", "429"),
+        (509, "", "509"), (200, "Too many requests", "429")] {
+        let addr = serve_seq(vec![(status, body)]);
+        let error = rt.block_on(client::get_text(&addr, None)).unwrap_err();
+        assert!(error.to_string().contains(expected));
+        assert!(!error.to_string().contains("private"));
+    }
 }

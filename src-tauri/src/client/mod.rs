@@ -12,3 +12,5 @@ pub mod parser;
 pub mod tags;
 pub mod thumb;
 pub mod url;
+
+pub mod cooldown;

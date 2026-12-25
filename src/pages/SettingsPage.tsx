@@ -327,6 +327,8 @@ export function SettingsPage() {
       <Section title="下载">
         <div className="st-grid">
           <TextSetting label="下载目录" value={s.download_dir ?? ""} placeholder="留空使用 图片/EhViewer" onChange={(v) => apply("download_dir", v)} />
+          <SwitchSetting label="图片地址预解析（下次启动下载生效）" checked={s.download_lookahead} onChange={(v) => apply("download_lookahead", v)} />
+          <SwitchSetting label="自动标记最新下载画廊" checked={s.auto_mark_downloads} onChange={(v) => apply("auto_mark_downloads", v)} />
           <NumberSetting label="并发线程数（1–10）" value={s.download_threads} onChange={(v) => apply("download_threads", Math.max(1, Math.min(10, v)))} />
           <NumberSetting label="下载页每页条数（默认 9）" value={s.download_list_page_size} onChange={(v) => apply("download_list_page_size", Math.max(1, Math.round(v)))} />
           <SwitchSetting label="始终下载原图" checked={s.download_always_original} onChange={(v) => apply("download_always_original", v)} />
@@ -434,7 +436,7 @@ export function SettingsPage() {
         </div>
         {diag && (
           <div className="st-diag">
-            <p className="st-hint">代理：{diag.proxy || "（直连）"} · 结论：{diag.ok ? "可达（可尝试刷新页面）" : "不可达，见下面分项"}</p>
+            <p className="st-hint">表站首页（{diag.proxy ? "代理" : "固定 IPv4"}） · {diag.ok ? "列表正常" : "未通过检查，见下方"} · 未检查详情页和登录状态</p>
             <div className="st-diag-list">
               {diag.steps.map((st, i) => (
                 <div key={i} className="st-diag-row">

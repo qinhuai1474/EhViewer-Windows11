@@ -69,6 +69,7 @@ export function DetailPage({ item, onBack, onPreviews, onRead }: Props) {
       d.pages,
       canonical,
       d.thumb || "",
+      item.markerSource && { ...item.markerSource, posted: item.posted || d.posted },
     )
       .then(() => setDlMsg("已加入下载队列"))
       .catch((e) => setDlMsg("下载失败：" + String(e)));

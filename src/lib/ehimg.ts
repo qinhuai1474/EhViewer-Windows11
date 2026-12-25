@@ -48,7 +48,6 @@ export function remoteImage(url: string, onProgress?: (percent: number) => void)
   const p = req.catch((e) => {
     imgCache.delete(url);
     const msg = errMessage(e);
-    console.error("fetch_image failed:", url, msg);
     throw new Error(msg);
   });
   cachePut(url, p);

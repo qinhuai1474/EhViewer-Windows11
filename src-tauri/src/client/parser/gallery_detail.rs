@@ -49,7 +49,7 @@ fn parse_script_meta(body: &str) -> EhResult<(u64, String)> {
     );
     let caps = rex
         .captures(body)
-        .ok_or_else(|| EhError::Parse("Can't parse gallery detail (no gid/token script)".into()))?;
+        .ok_or_else(|| EhError::Parse("未识别到画廊详情脚本，请检查页面内容或站点格式是否变化".into()))?;
     Ok((
         caps[1].parse().map_err(|_| EhError::Parse("bad gid".into()))?,
         caps[2].to_string(),
@@ -131,7 +131,7 @@ pub fn parse(body: &str) -> EhResult<GalleryDetail> {
         }
     }
     if body.contains(PINING_STRING) {
-        return Err(EhError::Validation("画廊已 pining".into()));
+        return Err(EhError::GalleryNotFound);
     }
     if body.contains(UNAVAILABLE) {
         return Err(EhError::GalleryNotFound);

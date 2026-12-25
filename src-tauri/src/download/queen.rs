@@ -2,7 +2,7 @@
 //!
 //! One gallery = one `SpiderQueen` task. Pages are resolved and written with a
 //! bounded worker pool (`download_threads`), already-downloaded files are skipped
-//! (resume), transient failures/509s retry with backoff, and an idle timeout / stop
+//! (resume), network failures retry with backoff, and an idle timeout / stop
 //! flag aborts the task. The disk layout lives in [`super::spider`].
 
 use std::future::Future;
@@ -24,12 +24,23 @@ use tokio::sync::Semaphore;
 /// Result of a completed `SpiderQueen.run()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueenResult {
+    Restricted {
+        complete: u32,
+        reason: &'static str,
+    },
     /// All pages finished.
-    Done { complete: u32 },
+    Done {
+        complete: u32,
+    },
     /// Aborted by user / stop.
-    Cancelled { complete: u32 },
+    Cancelled {
+        complete: u32,
+    },
     /// Some pages failed after retries; resumable.
-    Failed { complete: u32, failed: u32 },
+    Failed {
+        complete: u32,
+        failed: u32,
+    },
 }
 
 /// Abstraction over how a single page image is obtained, so the worker state
@@ -166,6 +177,7 @@ fn pick_fullsize_url(online: &crate::client::data::OnlinePage) -> String {
 struct SpiderQueenInner {
     total: u32,
     threads: usize,
+    lookahead: bool,
     idle_timeout: Duration,
     max_retries: u32,
     dir: PathBuf,
@@ -194,6 +206,7 @@ impl SpiderQueen {
             inner: Arc::new(SpiderQueenInner {
                 total,
                 threads: threads.max(1),
+                lookahead: false,
                 idle_timeout,
                 max_retries,
                 dir,
@@ -202,6 +215,11 @@ impl SpiderQueen {
                 on_page: None,
             }),
         }
+    }
+
+    pub fn with_lookahead(mut self, enabled: bool) -> Self {
+        Arc::get_mut(&mut self.inner).unwrap().lookahead = enabled;
+        self
     }
 
     pub fn on_page<F: Fn(u32, u32) + Send + Sync + 'static>(mut self, f: F) -> Self {
@@ -233,12 +251,15 @@ impl SpiderQueen {
         let mut done = existing.len() as u32;
         let mut missing = (0..total).filter(|i| !existing.contains(i));
         let mut failed = 0;
+        let mut restricted = None;
         // Allow one lookahead job per gallery. Only the URL is prepared while
         // all transfer slots are occupied; decoded bytes are never queued.
         let transfers = Arc::new(Semaphore::new(inner.threads));
         let mut tasks = tokio::task::JoinSet::new();
         loop {
-            while tasks.len() < inner.threads + 1 && !inner.cancel.load(Ordering::Relaxed) {
+            while tasks.len() < inner.threads + usize::from(inner.lookahead)
+                && !inner.cancel.load(Ordering::Relaxed)
+            {
                 let Some(index) = missing.next() else { break };
                 let job = self.inner.clone();
                 let slots = transfers.clone();
@@ -255,6 +276,12 @@ impl SpiderQueen {
             let Some(result) = tasks.join_next().await else {
                 break;
             };
+            if let Ok(Err(err)) = &result {
+                if let Some(reason) = err.restriction() {
+                    restricted = Some(reason);
+                    tasks.abort_all();
+                }
+            }
             if matches!(result, Ok(Ok(()))) {
                 done += 1;
                 if let Some(cb) = &inner.on_page {
@@ -264,7 +291,12 @@ impl SpiderQueen {
                 failed += 1;
             }
         }
-        if inner.cancel.load(Ordering::Relaxed) {
+        if let Some(reason) = restricted {
+            QueenResult::Restricted {
+                complete: done,
+                reason,
+            }
+        } else if inner.cancel.load(Ordering::Relaxed) {
             QueenResult::Cancelled { complete: done }
         } else if done == total {
             QueenResult::Done { complete: done }
@@ -312,6 +344,10 @@ async fn fetch_with_retry(
         match fut.await {
             Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
             Ok(_) => last = EhError::Internal("图片内容为空".into()),
+            Err(e) if e.restriction().is_some() => {
+                job.cancel.store(true, Ordering::Relaxed);
+                return Err(e);
+            }
             Err(e) => last = e,
         }
         attempt += 1;
@@ -459,6 +495,40 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[tokio::test]
+    async fn restriction_aborts_lookahead_and_preserves_resume_progress() {
+        struct Blocked(AtomicU32);
+        impl ImageFetcher for Blocked {
+            fn resolve(&self, index: u32) -> FetchFuture<'_, String> {
+                Box::pin(async move { Ok(index.to_string()) })
+            }
+            fn fetch(&self, _: u32, _: String) -> FetchFuture<'_, Vec<u8>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(EhError::Limited) })
+            }
+        }
+        let dir = tmp_dir("queen-limit");
+        std::fs::create_dir(&dir).unwrap();
+        write_image(&dir, 0, b"GIF89a").unwrap();
+        let fetcher = Arc::new(Blocked(AtomicU32::new(0)));
+        let q = SpiderQueen::new(
+            30,
+            1,
+            Duration::from_secs(2),
+            3,
+            dir.clone(),
+            fetcher.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(matches!(
+            q.run().await,
+            QueenResult::Restricted { complete: 1, .. }
+        ));
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
+        assert_eq!(scan_completed_pages(&dir, 30), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     struct GatedFetcher {
         resolved: std::sync::Mutex<Vec<u32>>,
         started: AtomicU32,
@@ -482,8 +552,10 @@ mod tests {
         }
     }
 
-    async fn gated_resume(cancel_queued: bool) {
-        let dir = tmp_dir(if cancel_queued {
+    async fn gated_resume(cancel_queued: bool, lookahead: bool) {
+        let dir = tmp_dir(if !lookahead {
+            "queen-no-lookahead"
+        } else if cancel_queued {
             "queen-stop-ready"
         } else {
             "queen-lookahead"
@@ -505,11 +577,11 @@ mod tests {
             fetcher.clone(),
             cancel.clone(),
         );
-        let task = tokio::spawn(async move { q.run().await });
+        let task = tokio::spawn(async move { q.with_lookahead(lookahead).run().await });
         // The first transfer cannot finish. The next missing URL must still
         // become ready, but neither a second transfer nor a third URL may start.
         tokio::time::timeout(Duration::from_secs(2), async {
-            while fetcher.resolved.lock().unwrap().len() < 2
+            while fetcher.resolved.lock().unwrap().len() < 1 + usize::from(lookahead)
                 || fetcher.started.load(Ordering::SeqCst) == 0
             {
                 tokio::task::yield_now().await;
@@ -520,7 +592,7 @@ mod tests {
         tokio::task::yield_now().await;
         let mut pages = fetcher.resolved.lock().unwrap().clone();
         pages.sort_unstable();
-        assert_eq!(pages, [0, 2]);
+        assert_eq!(pages, if lookahead { vec![0, 2] } else { vec![0] });
         assert_eq!(fetcher.started.load(Ordering::SeqCst), 1);
         cancel.store(cancel_queued, Ordering::Relaxed);
         fetcher.release.add_permits(4);
@@ -544,12 +616,17 @@ mod tests {
 
     #[tokio::test]
     async fn lookahead_is_bounded_and_skips_completed_pages() {
-        gated_resume(false).await;
+        gated_resume(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn disabled_lookahead_waits_for_transfer() {
+        gated_resume(false, false).await;
     }
 
     #[tokio::test]
     async fn cancellation_discards_prepared_url() {
-        gated_resume(true).await;
+        gated_resume(true, true).await;
     }
 
     #[tokio::test]
