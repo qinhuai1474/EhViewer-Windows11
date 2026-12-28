@@ -1,19 +1,12 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 
-const imgCache = new Map<string, Promise<string>>();
-/** Cap on cached image data-URL promises (LRU). Keeps rendered thumbnails warm
- * while bounding memory; evicted URLs re-fetch through the backend's disk cache. */
-const MAX_IMG_CACHE = 40;
+import { isBackground } from "./background";
+import { BlobCache } from "./blobCache";
 
-function cachePut(url: string, value: Promise<string>): void {
-  // Delete first so re-fetches move to the most-recently-used end.
-  imgCache.delete(url);
-  imgCache.set(url, value);
-  if (imgCache.size > MAX_IMG_CACHE) {
-    const oldest = imgCache.keys().next().value as string | undefined;
-    if (oldest !== undefined) imgCache.delete(oldest);
-  }
-}
+const thumbnails = new BlobCache<string>(40, 12 * 1024 * 1024);
+const pending = new Map<string, Promise<Blob>>();
+
+export function releaseThumbnails() { thumbnails.clear(); }
 
 interface ProgressPacket {
   received: number;
@@ -26,44 +19,36 @@ function errMessage(e: unknown): string {
   return "图片加载失败";
 }
 
-/**
- * Fetches an image through the Rust backend (proper UA/Referer/cookies) and
- * returns a `data:` URL. Cached per target so repeated renders don't re-fetch.
- * When `onProgress` is given, streams `0..1` fraction while the body downloads
- * (`total == 0` on the backend means unknown length, so no progress events fire
- * and the caller stays indeterminate). Mirrors SXJ's reader page progress.
- *
- * On failure the promise REJECTS with a user-facing message (never returns an
- * empty string) so callers can render a diagnosable error/retry state; the cache
- * entry is dropped so a later retry re-invokes the backend. Avoids the custom
- * `ehimg://` scheme, which is unreliable in the packaged app.
- */
-export function remoteImage(url: string, onProgress?: (percent: number) => void): Promise<string> {
-  const cached = imgCache.get(url);
+// Reader pages have a separate, gallery-scoped cache owned by ReaderPage.
+export function remoteImage(url: string, onProgress?: (percent: number) => void): Promise<Blob> {
+  const cached = thumbnails.get(url);
   if (cached) {
     onProgress?.(1);
-    return cached;
+    return Promise.resolve(cached);
   }
-  const req = onProgress ? invokeWithProgress(url, onProgress) : invoke<string>("fetch_image", { url });
-  const p = req.catch((e) => {
-    imgCache.delete(url);
-    const msg = errMessage(e);
-    throw new Error(msg);
-  });
-  cachePut(url, p);
-  return p;
+  const active = pending.get(url);
+  if (active) return active;
+  const req = onProgress ? invokeWithProgress(url, onProgress) : invoke<ArrayBuffer>("fetch_image", { url });
+  const result = req.then(bytes => {
+    const blob = new Blob([bytes]);
+    if (!onProgress && !isBackground()) thumbnails.put(url, blob);
+    return blob;
+  }).catch(e => { throw new Error(errMessage(e)); })
+    .finally(() => pending.delete(url));
+  pending.set(url, result);
+  return result;
 }
 
 /** Streams image download progress over a Tauri channel into `onProgress`. */
 function invokeWithProgress(
   url: string,
   onProgress: (percent: number) => void,
-): Promise<string> {
+): Promise<ArrayBuffer> {
   const channel = new Channel<ProgressPacket>();
   channel.onmessage = (packet) => {
     if (packet.total > 0) {
       onProgress(Math.min(1, packet.received / packet.total));
     }
   };
-  return invoke<string>("fetch_image_progress", { url, onEvent: channel });
+  return invoke<ArrayBuffer>("fetch_image_progress", { url, onEvent: channel });
 }

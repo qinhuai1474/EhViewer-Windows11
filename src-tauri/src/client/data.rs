@@ -13,6 +13,10 @@ pub struct GalleryInfo {
     pub category: String,
     pub posted: String,
     pub uploader: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub circle: String,
     pub rating: f32,
     pub pages: u32,
     pub thumb_width: u32,
@@ -85,6 +89,10 @@ pub struct GalleryDetail {
     pub thumb: Option<String>,
     pub category: String,
     pub uploader: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub circle: String,
     pub posted: String,
     pub language: String,
     pub size: String,
@@ -131,6 +139,8 @@ pub struct PreviewItem {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OnlinePage {
+    #[serde(skip)]
+    pub(crate) reload_key: Option<String>,
     pub gid: u64,
     pub index: u32,
     pub image_url: String,

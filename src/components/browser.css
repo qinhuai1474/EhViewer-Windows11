@@ -85,6 +85,26 @@
   border-bottom: 1px solid var(--color-border);
 }
 
+.history-order {
+  display: flex;
+  margin-left: auto;
+  margin-right: 12px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--color-bg);
+}
+.history-order button {
+  padding: 3px 7px;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.history-order button:hover { color: var(--color-text); }
+.history-order button[aria-pressed="true"] { background: var(--color-accent); color: white; }
+
 .history-clear {
   background: none;
   border: none;
@@ -200,3 +220,16 @@
   border-radius: 6px;
   cursor: pointer;
 }
+
+.filter-panel summary { cursor: pointer; }
+.filter-row button, .filter-row select {
+  border: 1px solid var(--color-border);
+  background: var(--color-bg-card);
+  color: var(--color-text);
+  border-radius: 6px;
+  padding: 5px 10px;
+  cursor: pointer;
+}
+.filter-row button[type=submit] { background: var(--color-accent); color: white; }
+.filter-row button:disabled { opacity: .5; cursor: default; }
+.filter-check { cursor: pointer; accent-color: var(--color-accent); }

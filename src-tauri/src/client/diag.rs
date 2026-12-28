@@ -272,7 +272,6 @@ async fn inspect_home(builder: reqwest::ClientBuilder, url: &str, label: &str) -
     match resp.text().await {
         Ok(body) => {
             if let Some(error) = super::cooldown::ban(&body) {
-                super::cooldown::observe(&error);
                 return probe_failure(label, &format!("已连接 · HTTP {code} · {error}"));
             }
             assess(label, code, &body)

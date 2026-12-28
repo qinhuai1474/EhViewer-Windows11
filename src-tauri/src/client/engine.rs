@@ -45,6 +45,7 @@ pub fn apply_settings(s: &crate::settings::Settings) {
     url::set_host_override(s.custom_host.clone());
     dns::apply_hosts_text(&s.hosts_override);
     url::set_image_host_allowlist(&s.image_host_allowlist);
+    super::cooldown::select_route(s.site);
 }
 /// Refreshes the uconfig cookie on the client from the current settings.
 pub fn apply_uconfig() {
@@ -59,15 +60,42 @@ fn apply_thumb(opt: Option<String>) -> Option<String> {
     opt.map(|u| super::thumb::apply(&u))
 }
 
+// Capture credits before display translation can remove a tag namespace.
+fn credits<'a>(tags: impl Iterator<Item = (&'a str, &'a str)>) -> (String, String) {
+    let (mut artist, mut group, mut circle) = ("", "", "");
+    for (namespace, value) in tags {
+        let value = value.trim();
+        if value.is_empty() { continue; }
+        match namespace.trim().trim_end_matches(':').trim().to_ascii_lowercase().as_str() {
+            "artist" if artist.is_empty() => artist = value,
+            "group" if group.is_empty() => group = value,
+            "circle" if circle.is_empty() => circle = value,
+            _ => {}
+        }
+    }
+    (artist.into(), if group.is_empty() { circle } else { group }.into())
+}
+
+#[test]
+fn credits_use_only_explicit_namespaces() {
+    let list = ["uploader:Poster", "Artist: Creator", "group:Studio", "artist:Other"];
+    assert_eq!(credits(list.iter().filter_map(|s| s.split_once(':'))),
+        ("Creator".into(), "Studio".into()));
+    assert_eq!(credits([("uploader", "Poster"), ("artist:", " ")].into_iter()), Default::default());
+    assert_eq!(credits([("circle:", "Team")].into_iter()), ("".into(), "Team".into()));
+}
+
 /// Fetches a gallery list page and parses it.
 pub async fn get_gallery_list(url: &str) -> EhResult<GalleryListResult> {
     apply_uconfig();
     if site_switch_needed(&url) {
-        client::set_site(if url.contains("exhentai") { 1 } else { 0 });
+        client::set_site(if super::url::url_host(url).as_deref() == Some("exhentai.org") { 1 } else { 0 });
+        super::cooldown::select_route(client::site());
     }
     let body = client::get_text(url, None).await?;
     let mut result = gallery_list::parse(&body)?;
     for item in result.items.iter_mut() {
+        (item.artist, item.circle) = credits(item.tags.iter().filter_map(|t| t.split_once(':')));
         for tag in item.tags.iter_mut() {
             *tag = tags::translate_list_tag(tag);
         }
@@ -80,7 +108,7 @@ pub async fn get_gallery_list(url: &str) -> EhResult<GalleryListResult> {
 
 /// Detects whether the given URL implies an EX site switch.
 fn site_switch_needed(url: &str) -> bool {
-    let contains_ex = url.contains("exhentai.org");
+    let contains_ex = super::url::url_host(url).as_deref() == Some("exhentai.org");
     (contains_ex as u8) != client::site()
 }
 
@@ -88,6 +116,7 @@ fn site_switch_needed(url: &str) -> bool {
 fn ensure_site(site: u8) {
     if client::site() != site {
         client::set_site(site);
+        super::cooldown::select_route(site);
     }
     apply_uconfig();
 }
@@ -103,6 +132,9 @@ pub async fn get_gallery_detail(
     let u = url::gallery_detail_url(site, gid, token, index, false);
     let body = client::get_text(&u, None).await?;
     let mut detail = gallery_detail::parse(&body)?;
+    (detail.artist, detail.circle) = credits(detail.tags.iter().flat_map(|group| {
+        group.tags.iter().map(move |tag| (group.name.as_str(), tag.as_str()))
+    }));
     for group in detail.tags.iter_mut() {
         let namespace = group.name.clone();
         for tag in group.tags.iter_mut() {
@@ -144,13 +176,23 @@ pub async fn get_online_page(
     index: u32,
     p_token: &str,
 ) -> EhResult<OnlinePage> {
+    get_online_page_with_reload(site, gid, token, index, p_token, None).await
+}
+
+pub(crate) async fn get_online_page_with_reload(
+    site: u8, gid: u64, token: &str, index: u32, p_token: &str, reload: Option<&str>,
+) -> EhResult<OnlinePage> {
     ensure_site(site);
     let p_token = if p_token.is_empty() {
         resolve_online_token(site, gid, token, index).await?
     } else {
         p_token.to_string()
     };
-    let u = url::gallery_page_url(site, gid, index, &p_token);
+    let mut u = url::gallery_page_url(site, gid, index, &p_token);
+    if let Some(key) = reload {
+        u.push_str("?nl=");
+        u.push_str(key);
+    }
     let body = client::get_text(&u, Some(&url::gallery_detail_url(site, gid, token, 0, false))).await?;
     let page = gallery_page::parse(&body, gid, index)?;
     // Trust the reader image host so `fetch_image` can load it even when it is

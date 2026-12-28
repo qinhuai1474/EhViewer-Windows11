@@ -136,8 +136,9 @@ impl ListQuery {
 
     fn build_normal(&self) -> String {
         let mut pairs: Vec<(&str, String)> = Vec::new();
-        if self.category != 0 {
-            pairs.push(("f_cats", ((!self.category as u64) & CAT_ALL).to_string()));
+        // The UI already supplies the excluded bits. Explicit zero overrides site defaults.
+        if self.category != 0 || self.advance != -1 {
+            pairs.push(("f_cats", ((self.category as u64) & CAT_ALL).to_string()));
         }
         if let Some(kw) = self.keyword.as_deref() {
             let kw = kw.trim();
@@ -233,11 +234,35 @@ mod tests {
     }
 
     #[test]
+    fn advanced_filters_on_both_sites() {
+        locked(|| {
+            for site in [0, 1] {
+                let mut q = ListQuery {
+                    site, category: 1023 ^ 4, keyword: Some("A & B".into()),
+                    advance: AS_SNAME | AS_STAGS | AS_STO | AS_SH | AS_SFL | AS_SFU | AS_SFT,
+                    min_rating: 4, page_from: 30, page_to: 200, ..Default::default()
+                };
+                let url = q.build();
+                assert!(url.ends_with("?f_cats=1019&f_search=A%20%26%20B&advsearch=1&f_sname=on&f_stags=on&f_sto=on&f_sh=on&f_sfl=on&f_sfu=on&f_sft=on&f_sr=on&f_srdd=4&f_sp=on&f_spf=30&f_spt=200"), "{url}");
+                q.category = 0;
+                q.advance = AS_SNAME | AS_STAGS;
+                q.page_from = -1;
+                let url = q.build();
+                assert!(url.contains("?f_cats=0&") && url.ends_with("&f_sp=on&f_spt=200"));
+                assert!(!url.contains("f_sto=") && !url.contains("f_sh="));
+                q.page_from = 30;
+                q.page_to = -1;
+                assert!(q.build().ends_with("&f_sp=on&f_spf=30"));
+            }
+        });
+    }
+
+    #[test]
     fn category_excluded() {
         locked(|| {
             let q = ListQuery { mode: MODE_NORMAL, site: 0, category: 6, ..Default::default() };
             let u = q.build();
-            assert!(u.contains("f_cats=1017"), "{}", u);
+            assert!(u.contains("f_cats=6"), "{}", u);
         });
     }
 
@@ -278,18 +303,18 @@ mod tests {
                 category: 0x2 | 0x4,
                 ..Default::default()
             };
-            assert_eq!(q.build(), "https://e-hentai.org/?f_cats=1017");
+            assert_eq!(q.build(), "https://e-hentai.org/?f_cats=6");
             // No exclusions -> no f_cats param at all.
             let q0 = ListQuery { mode: MODE_NORMAL, site: 0, category: 0, ..Default::default() };
             assert_eq!(q0.build(), "https://e-hentai.org/");
-            // Exclude every category -> nothing to show (f_cats=0).
+            // Exclude every category -> all ten exclusion bits set.
             let qa = ListQuery {
                 mode: MODE_NORMAL,
                 site: 0,
                 category: cfgcat::CAT_ALL as i64,
                 ..Default::default()
             };
-            assert_eq!(qa.build(), "https://e-hentai.org/?f_cats=0");
+            assert_eq!(qa.build(), "https://e-hentai.org/?f_cats=1023");
         });
     }
 

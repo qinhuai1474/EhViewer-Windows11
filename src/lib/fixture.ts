@@ -3,7 +3,7 @@
 // connection (which is Cloudflare-gated on the dev network).
 
 import type { GalleryListResult } from "../types";
-import type { GalleryDetail, PreviewItem, GalleryToken } from "./types";
+import type { GalleryDetail, PreviewItem } from "./types";
 
 export const isMock = () =>
   typeof localStorage !== "undefined" && localStorage.getItem("ehMock") === "1";
@@ -13,7 +13,7 @@ function placeholder(label: string, w: number, h: number): string {
   return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
 
-export const fixtureList: GalleryListResult = {
+export const fixtureList = (): GalleryListResult => ({
   items: Array.from({ length: 24 }, (_, i) => ({
     gid: 1000 + i,
     token: `token${i}`,
@@ -40,7 +40,7 @@ export const fixtureList: GalleryListResult = {
     last: "fixture://home?prev=1",
   },
   requestedUrl: "fixture://home",
-};
+});
 
 export function fixtureDetail(gid: number): GalleryDetail {
   return {
@@ -96,11 +96,6 @@ export function fixtureOnlinePage(gid: number, index: number) {
     showKey: null,
   };
 }
-
-export function fixtureToken(gid: number): GalleryToken {
-  return { gid, token: `token${gid}` };
-}
-
 
 // Mock download list for offline (ehMock=1) development of the Downloads page.
 import type { DownloadItem } from "./types";

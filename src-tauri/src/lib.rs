@@ -1,5 +1,6 @@
 #![cfg_attr(mobile, tauri::mobile_entry_point)]
 
+mod background;
 pub mod client;
 pub mod db;
 pub mod download;
@@ -25,16 +26,6 @@ pub struct AppState {
     pub settings_path: PathBuf,
     pub settings: Arc<std::sync::Mutex<settings::Settings>>,
     pub quit: Arc<AtomicBool>,
-}
-
-/// Returns app metadata for the frontend.
-#[tauri::command]
-fn app_meta() -> serde_json::Value {
-    serde_json::json!({
-        "name": "EhViewer for Windows 11",
-        "version": env!("CARGO_PKG_VERSION"),
-        "modules": ["home", "popular", "downloads", "settings"],
-    })
 }
 
 /// Runs an end-to-end network diagnostic for the current machine (proxy / DNS /
@@ -116,29 +107,6 @@ async fn get_online_page(
     page_result(manager.inner(), client::engine::get_online_page(site, gid, &token, index, &p_token).await).await
 }
 
-/// Bulk gallery metadata via the gdata API.
-#[tauri::command]
-async fn get_gallery_metadata(
-    site: u8,
-    pairs: Vec<(u64, String)>,
-) -> Result<Vec<client::data::GalleryInfo>, String> {
-    client::engine::get_gallery_metadata(site, pairs)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-/// Resolves a page token via the showpage API.
-#[tauri::command]
-async fn resolve_showpage(
-    site: u8,
-    gids: Vec<u64>,
-    page: u32,
-) -> Result<client::data::GalleryToken, String> {
-    client::engine::resolve_showpage(site, gids, page)
-        .await
-        .map_err(|e| e.to_string())
-}
-
 /// Builds a list/search/popular URL from structured query parameters.
 #[tauri::command]
 fn build_list_url(
@@ -168,17 +136,18 @@ fn build_list_url(
 }
 
 #[tauri::command]
-async fn downloaded_page(app: tauri::AppHandle, gid: u64, index: u32) -> Option<String> {
+async fn downloaded_page(app: tauri::AppHandle, gid: u64, index: u32) -> tauri::ipc::Response {
     let db = app.state::<AppState>().db.clone();
-    tauri::async_runtime::spawn_blocking(move || ehimg::downloaded_page(&db, gid, index))
-        .await.ok().flatten()
+    let bytes = tauri::async_runtime::spawn_blocking(move || ehimg::downloaded_page(&db, gid, index))
+        .await.ok().flatten().unwrap_or_default();
+    tauri::ipc::Response::new(bytes)
 }
 
 /// Fetches an image via the backend (with proper UA/Referer/cookies) and
-/// returns a `data:` URL the webview can render directly.
+/// returns raw image bytes without JSON or Base64 expansion.
 #[tauri::command]
-async fn fetch_image(url: String) -> Result<String, String> {
-    ehimg::data_url(&url).await
+async fn fetch_image(app: tauri::AppHandle, url: String) -> Result<tauri::ipc::Response, String> {
+    ehimg::image_bytes(&url, &app).await.map(tauri::ipc::Response::new)
 }
 
 /// Per-image download progress emitted while `fetch_image_progress` streams the
@@ -197,12 +166,12 @@ async fn fetch_image_progress(
     manager: tauri::State<'_, Arc<DownloadManager>>,
     url: String,
     on_event: Channel<ImageProgress>,
-) -> Result<String, String> {
-    let result = ehimg::data_url_progress(&url, |received, total| {
+) -> Result<tauri::ipc::Response, String> {
+    let result = ehimg::image_bytes_progress(&url, |received, total| {
         let _ = on_event.send(ImageProgress { received, total });
     })
     .await;
-    page_result(manager.inner(), result).await
+    page_result(manager.inner(), result).await.map(tauri::ipc::Response::new)
 }
 
 // ----- download commands -----
@@ -221,10 +190,9 @@ async fn download_start(
     total: u32,
     url: String,
     thumb: String,
-    source: Option<db::markers::Source>,
 ) -> Result<(), String> {
     let m = app.state::<Arc<DownloadManager>>();
-    m.start_download(gid, token, title, label, artist, language, group, total, url, thumb, source)
+    m.start_download(gid, token, title, label, artist, language, group, total, url, thumb)
         .await
 }
 
@@ -254,6 +222,21 @@ async fn download_relabel(app: tauri::AppHandle, gid: u64, label: String) -> Res
     m.relabel_download(gid, &label).await
 }
 
+#[tauri::command]
+async fn download_order(app:tauri::AppHandle,gid:u64,action:String,target:Option<u64>)->Result<(),String>{
+    app.state::<Arc<DownloadManager>>().reorder(gid,&action,target).await
+}
+
+#[tauri::command]
+fn download_bytes()->u64{
+    client::client::TRANSFERRED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[tauri::command]
+async fn downloaded_history(app:tauri::AppHandle,ids:Vec<u64>)->Result<Vec<u64>,String>{
+    app.state::<AppState>().db.history_hits(ids).map_err(|_|"读取下载历史失败".into())
+}
+
 /// Returns the full download list.
 #[tauri::command]
 async fn download_list(app: tauri::AppHandle) -> Result<Vec<db::DownloadDto>, String> {
@@ -261,7 +244,7 @@ async fn download_list(app: tauri::AppHandle) -> Result<Vec<db::DownloadDto>, St
     m.list_downloads()
 }
 
-/// Recursively renames marked gallery folders to `[Author] Title`. Queued items
+/// Recursively renames selected gallery folders to `[Author] Title`. Queued items
 /// are removed from the download queue after success; off-queue items are renamed
 /// in place. `preview = true` only builds the before/after plan in memory.
 #[tauri::command]
@@ -321,6 +304,9 @@ fn settings_set(
         snap
     };
     let _ = app.emit(EV_SETTINGS_CHANGED, ());
+    if matches!(key.as_str(),"download_index_enabled" | "download_dir") {
+        app.state::<Arc<DownloadManager>>().refresh_index(true);
+    }
     if archive_requested {
         let manager = app.state::<Arc<DownloadManager>>().inner().clone();
         tauri::async_runtime::spawn(async move {
@@ -367,7 +353,10 @@ async fn cookie_verify(app: tauri::AppHandle, site: u8) -> Result<serde_json::Va
         client::engine::apply_settings(&preview);
     }
     let url = client::url::home_url(site);
-    match client::client::get_text(&url, None).await {
+    let result = client::client::get_text(&url, None).await;
+    let current = state.settings.lock().unwrap().clone();
+    if current.site != site { client::engine::apply_settings(&current); }
+    match result {
         Ok(_) => Ok(serde_json::json!({ "ok": true, "message": "站点连接正常" })),
         Err(e) => Ok(serde_json::json!({ "ok": false, "message": format!("验证失败：{e}") })),
     }
@@ -382,6 +371,7 @@ fn settings_for_export(source: &settings::Settings, include_sensitive: bool) -> 
         out.config.hah_client_passkey.clear();
         out.download_dir = None;
         out.rename_scan_dir.clear();
+        out.favorite_authors.clear();
         out.tag_translation_file = None;
         out.proxy_url = None;
         out.hosts_override.clear();
@@ -399,6 +389,7 @@ fn preserve_local_secrets(target: &mut settings::Settings, current: &settings::S
     target.config.hah_client_passkey = current.config.hah_client_passkey.clone();
     target.download_dir = current.download_dir.clone();
     target.rename_scan_dir = current.rename_scan_dir.clone();
+    target.favorite_authors = current.favorite_authors.clone();
     target.tag_translation_file = current.tag_translation_file.clone();
     target.proxy_url = current.proxy_url.clone();
     target.hosts_override = current.hosts_override.clone();
@@ -500,6 +491,7 @@ fn import_data(
     };
     if full { manager.while_idle(apply)?; } else { apply()?; }
     let _ = app.emit(EV_SETTINGS_CHANGED, ());
+    manager.refresh_index(true);
     Ok(result)
 }
 
@@ -517,7 +509,7 @@ fn set_setting_field(s: &mut settings::Settings, key: &str, value: &serde_json::
         "reading_start_position" => s.reading_start_position = str_v.unwrap_or_else(|| s.reading_start_position.clone()),
         "reading_vertical_preload" => s.reading_vertical_preload = (value.as_u64().unwrap_or(20) as u32).min(20),
         "download_dir" => s.download_dir = some_str,
-        "auto_mark_downloads" => s.auto_mark_downloads = value.as_bool().unwrap_or(false),
+        "download_index_enabled" => s.download_index_enabled = value.as_bool().unwrap_or(false),
         "download_lookahead" => s.download_lookahead = value.as_bool().unwrap_or(false),
         "download_threads" => s.download_threads = value.as_u64().unwrap_or(1) as u32,
         "download_always_original" => s.download_always_original = value.as_bool().unwrap_or(false),
@@ -529,8 +521,12 @@ fn set_setting_field(s: &mut settings::Settings, key: &str, value: &serde_json::
             s.download_archive_completed = value.as_bool().unwrap_or(false)
         }
         "download_interval_secs" => s.download_interval_secs = value.as_u64().unwrap_or(5) as u64,
+        "favorite_authors" => {
+            let entries: Vec<String> = serde_json::from_value(value.clone()).map_err(|_| "收藏作者格式无效")?;
+            s.favorite_authors = download::naming::validate_authors(entries)?;
+        }
         "rename_filter_terms" => {
-            s.rename_filter_terms = value
+            let terms: Vec<String> = value
                 .as_array()
                 .map(|arr| {
                     arr.iter()
@@ -540,13 +536,17 @@ fn set_setting_field(s: &mut settings::Settings, key: &str, value: &serde_json::
                         .collect()
                 })
                 .unwrap_or_default();
+            download::naming::validate_terms(&terms)?;
+            s.rename_filter_terms = terms;
         }
+        "rename_scan_all" => s.rename_scan_all = value.as_bool().unwrap_or(false),
         "rename_scan_dir" => s.rename_scan_dir = str_v.unwrap_or_default(),
         "proxy_type" => s.proxy_type = (value.as_u64().unwrap_or(0) as u8).min(3),
         "proxy_url" => s.proxy_url = some_str,
         "hosts_override" => s.hosts_override = str_v.unwrap_or_default(),
         "timeout_secs" => s.timeout_secs = value.as_u64().unwrap_or(30),
-        "max_retries" => s.max_retries = value.as_u64().unwrap_or(3) as u32,
+        "queue_retries" => s.queue_retries = value.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("队列循环重试次数须为非负整数")?,
+        "max_retries" => s.max_retries = value.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("下载重试次数须为非负整数")?,
         "image_cache_size_mb" => s.image_cache_size_mb = value.as_u64().unwrap_or(100) as u32,
         "custom_host" => s.custom_host = some_str,
         "image_host_allowlist" => s.image_host_allowlist = str_v.unwrap_or_default(),
@@ -566,6 +566,7 @@ fn record_from_json(v: &serde_json::Value) -> Option<db::DownloadRecord> {
         token: v.get("token").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         title: v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         label: v.get("label").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        artist_from_tag: v.get("artistFromTag").and_then(|v| v.as_bool()).unwrap_or(false),
         artist: v.get("artist").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         language: v.get("language").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         group: v.get("group").and_then(|x| x.as_str()).unwrap_or("").to_string(),
@@ -601,7 +602,8 @@ fn state_from_json(v: Option<&serde_json::Value>) -> i32 {
 }
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    ehimg::register(tauri::Builder::default())
+    tauri::Builder::default()
+        .manage(background::Background::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             // A second launch of the exe focuses the already-running main window
@@ -610,6 +612,7 @@ pub fn run() {
                 let _ = w.unminimize();
                 let _ = w.show();
                 let _ = w.set_focus();
+                background::sync(&w);
             }
         }))
         .setup(|app| {
@@ -657,12 +660,14 @@ pub fn run() {
             let handle = app.handle().clone();
             client::cooldown::init(config_dir.join("site-cooldown.json"), move |state| {
                 let _ = handle.emit("site-cooldown", state);
+                if client::cooldown::active().is_none() { return; }
                 if let Some(manager) = weak.upgrade() {
                     tauri::async_runtime::spawn(async move {
                         manager.pause_restricted("站点暂时限制访问").await;
                     });
                 }
             });
+            client::cooldown::select_route(settings.lock().unwrap().site);
             let manager_clone = manager.clone();
             manager_clone.start();
 
@@ -692,6 +697,7 @@ pub fn run() {
                             let _ = w.show();
                             let _ = w.unminimize();
                             let _ = w.set_focus();
+                            background::sync(&w);
                         }
                     }
                     "quit" => {
@@ -704,7 +710,11 @@ pub fn run() {
 
             if let Some(window) = app.get_webview_window("main") {
                 let win = window.clone();
+                background::sync(&window);
                 window.on_window_event(move |event| {
+                    if matches!(event, tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true)) {
+                        background::sync(&win);
+                    }
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         let state = win.state::<AppState>();
                         let hide = state.settings.lock().unwrap().close_to_tray;
@@ -712,6 +722,7 @@ pub fn run() {
                         if hide && !quitting {
                             api.prevent_close();
                             let _ = win.hide();
+                            background::sync(&win);
                             let _ = win.emit("tray-hidden", ());
                         }
                     }
@@ -721,29 +732,33 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            app_meta,
+            background::window_background,
             get_gallery_list,
             get_gallery_detail,
             get_preview_set,
             get_online_page,
-            get_gallery_metadata,
-            resolve_showpage,
             split::split_sources,
             split::split_thumbnail,
             split::split_gallery,
+            split::merge::merge_sources,
+            split::merge::merge_cover,
+            split::merge::merge_input_mode,
+            split::merge::merge_gallery,
             downloaded_page,
             fetch_image,
             fetch_image_progress,
             build_list_url,
             save_reading_progress,
             get_reading_progress,
-            db::markers::search_markers,
             download_start,
             download_resume,
             download_stop,
             download_delete,
             download_relabel,
             download_list,
+            download_order,
+            download_bytes,
+            downloaded_history,
             rename_download_dirs,
             settings_get,
             settings_set,
@@ -830,6 +845,40 @@ mod tests {
         assert_eq!(state_from_json(Some(&serde_json::json!(3))), 3);
         assert_eq!(state_from_json(Some(&serde_json::json!("failed"))), 4);
         assert_eq!(state_from_json(None), 0);
+    }
+
+    #[test]
+    fn favorite_authors_are_private_and_independent() {
+        let mut s: settings::Settings = serde_json::from_str("{}").unwrap();
+        assert!(s.favorite_authors.is_empty());
+        set_setting_field(&mut s, "favorite_authors", &serde_json::json!([
+            " Sample ", "sample", "ＳＡＭＰＬＥ", "Second  Name", "second  NAME"
+        ])).unwrap();
+        assert!(set_setting_field(&mut s, "favorite_authors", &serde_json::json!(["Bad/Name"])).is_err());
+        set_setting_field(&mut s, "rename_filter_terms", &serde_json::json!([])).unwrap();
+        assert_eq!(s.favorite_authors, ["Sample","Second  Name"]);
+        let mut safe = settings_for_export(&s, false);
+        assert!(safe.favorite_authors.is_empty());
+        preserve_local_secrets(&mut safe, &s);
+        assert_eq!(safe.favorite_authors,s.favorite_authors);
+        let saved: settings::Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(saved.favorite_authors, s.favorite_authors);
+        set_setting_field(&mut s, "favorite_authors", &serde_json::json!([])).unwrap();
+        assert!(s.favorite_authors.is_empty());
+    }
+
+    #[test]
+    fn independent_retry_settings_survive_old_and_new_configs() {
+        let defaults = settings::Settings::default();
+        assert_eq!((defaults.max_retries, defaults.queue_retries), (5, 5));
+        let mut s: settings::Settings = serde_json::from_str(r#"{"max_retries":2}"#).unwrap();
+        assert_eq!((s.max_retries, s.queue_retries), (2, 5));
+        set_setting_field(&mut s, "queue_retries", &serde_json::json!(0)).unwrap();
+        assert_eq!((s.max_retries, s.queue_retries), (2, 0));
+        set_setting_field(&mut s, "max_retries", &serde_json::json!(3)).unwrap();
+        assert!(set_setting_field(&mut s, "queue_retries", &serde_json::json!(-1)).is_err());
+        let restored: settings::Settings = serde_json::from_value(serde_json::to_value(s).unwrap()).unwrap();
+        assert_eq!((restored.max_retries, restored.queue_retries), (3, 0));
     }
 
     #[test]

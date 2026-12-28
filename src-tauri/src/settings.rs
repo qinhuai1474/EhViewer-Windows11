@@ -12,7 +12,7 @@ use crate::client::config::EhConfig;
 
 /// Prefix marking a DPAPI-encrypted cookie value in the JSON file.
 pub const DPAPI_PREFIX: &str = "dpapi:";
-pub const CURRENT_SETTINGS_VERSION: u32 = 2;
+pub const CURRENT_SETTINGS_VERSION: u32 = 3;
 
 fn legacy_settings_version() -> u32 {
     1
@@ -52,7 +52,7 @@ pub struct Settings {
     /// Download directory override.
     pub download_dir: Option<String>,
     pub download_threads: u32,
-    pub auto_mark_downloads: bool,
+    pub download_index_enabled: bool,
     pub download_lookahead: bool,
     /// Always fetch the original (full-size) image rather than the auto-scaled one.
     pub download_always_original: bool,
@@ -67,9 +67,11 @@ pub struct Settings {
     /// User-defined tags stripped when renaming gallery folders. Empty = the
     /// built-in default list (see `download::naming::default_filter_terms`).
     pub rename_filter_terms: Vec<String>,
+    pub favorite_authors: Vec<String>,
     /// Fixed folder scanned by the gallery rename tool. Empty = the configured
     /// download root. Never falls back to or touches anything outside this path.
     pub rename_scan_dir: String,
+    pub rename_scan_all: bool,
 
     // ----- advanced -----
     /// Proxy type: 0 = direct, 1 = system, 2 = HTTP, 3 = SOCKS5 (mirrors SXJ).
@@ -82,7 +84,9 @@ pub struct Settings {
     pub timeout_secs: u64,
     /// Download retry count for transient failures (e.g. timeout).
     pub max_retries: u32,
-    /// `ehimg://` disk cache size hint in MB (documented; enforced on the backend).
+    /// Number of additional FIFO rounds for an incomplete gallery.
+    pub queue_retries: u32,
+    /// Image disk cache size hint in MB (documented; enforced on the backend).
     pub image_cache_size_mb: u32,
     /// Optional custom EH host override (for self-hosted / mirror setups).
     pub custom_host: Option<String>,
@@ -119,7 +123,7 @@ impl Default for Settings {
             reading_vertical_preload: 20,
             download_dir: None,
             download_threads: 3,
-            auto_mark_downloads: false,
+            download_index_enabled: true,
             download_lookahead: false,
             download_always_original: false,
             download_list_page_size: 9,
@@ -127,12 +131,15 @@ impl Default for Settings {
             download_archive_completed: false,
             download_interval_secs: 5,
             rename_filter_terms: Vec::new(),
+            favorite_authors: Vec::new(),
             rename_scan_dir: String::new(),
+            rename_scan_all: false,
             proxy_type: 0,
             proxy_url: None,
             hosts_override: String::new(),
             timeout_secs: 30,
-            max_retries: 3,
+            max_retries: 5,
+            queue_retries: 5,
             image_cache_size_mb: 100,
             custom_host: None,
             image_host_allowlist: String::new(),
@@ -184,8 +191,19 @@ impl Settings {
     pub(crate) fn apply_migrations(&mut self) -> bool {
         let mut changed = false;
         if self.settings_version < CURRENT_SETTINGS_VERSION {
-            if self.download_list_page_size == 12 {
+            if self.settings_version < 2 && self.download_list_page_size == 12 {
                 self.download_list_page_size = 9;
+            }
+            // Upgrade complete copies of the old library, never curated subsets.
+            let added = ["animated", "接稿中"];
+            let terms = &mut self.rename_filter_terms;
+            if !terms.is_empty() && crate::download::naming::default_filter_terms()
+                .iter().all(|t| added.contains(&t.as_str()) || terms.contains(t)) {
+                for tag in added {
+                    if !terms.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                        terms.push(tag.into());
+                    }
+                }
             }
             self.settings_version = CURRENT_SETTINGS_VERSION;
             changed = true;
@@ -336,6 +354,28 @@ mod tests {
         assert_eq!(loaded.download_threads, 7);
         assert!(loaded.download_always_original);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn upgrade_baseline_tags_once_without_resetting_preferences() {
+        let mut s = Settings::default();
+        s.settings_version = 2;
+        s.download_list_page_size = 12;
+        s.rename_filter_terms = crate::download::naming::default_filter_terms();
+        s.rename_filter_terms.retain(|v| v != "animated" && v != "接稿中");
+        s.rename_filter_terms.push("uncensored".into());
+        assert!(s.apply_migrations());
+        assert_eq!(s.download_list_page_size, 12);
+        for tag in ["animated","接稿中","uncensored"] {
+            assert!(s.rename_filter_terms.iter().any(|t| t == tag));
+        }
+        s.rename_filter_terms.retain(|v| v != "animated");
+        assert!(!s.apply_migrations());
+        assert!(!s.rename_filter_terms.contains(&"animated".to_owned()));
+        s.settings_version = 2;
+        s.rename_filter_terms = vec!["pixiv".into()];
+        s.apply_migrations();
+        assert_eq!(s.rename_filter_terms, ["pixiv"]);
     }
 
     #[test]

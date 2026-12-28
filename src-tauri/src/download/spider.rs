@@ -66,7 +66,17 @@ pub(super) fn completed_pages(
     dir: &Path,
     total: u32,
 ) -> std::io::Result<std::collections::HashSet<u32>> {
+    scan(dir,total,false)
+}
+
+pub(super) fn repair_scan(dir:&Path,total:u32)->std::io::Result<std::collections::HashSet<u32>>{
+    scan(dir,total,true)
+}
+
+fn scan(dir:&Path,total:u32,repair:bool)->std::io::Result<std::collections::HashSet<u32>>{
+    use std::io::Read;
     let mut pages = std::collections::HashSet::new();
+    let mut quarantine=Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -83,7 +93,19 @@ pub(super) fn completed_pages(
             continue;
         }
         if entry.file_type()?.is_file() {
-            pages.insert(page - 1);
+            let mut file=std::fs::File::open(entry.path())?;
+            let mut head=[0;16];
+            let len=file.metadata()?.len().min(16) as usize;
+            file.read_exact(&mut head[..len])?;
+            if (detect_image_ext(&head[..len]).is_none() || !pages.insert(page-1)) && repair {
+                quarantine.push(entry.path());
+            }
+        }
+    }
+    for path in quarantine {
+        for n in 0u64.. {
+            let backup=path.with_file_name(format!("{}.invalid-{n}",path.file_name().unwrap().to_string_lossy()));
+            if !backup.try_exists()? {std::fs::rename(&path,backup)?;break}
         }
     }
     Ok(pages)
@@ -104,8 +126,14 @@ pub fn write_image(dir: &Path, index: u32, bytes: &[u8]) -> std::io::Result<Path
     })?;
     let path = dir.join(image_filename(index, ext));
     let tmp = dir.join(format!(".tmp-{:08}", index));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, &path)?;
+    if path.try_exists()? {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    let result = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &path));
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(path)
 }
 
@@ -308,7 +336,7 @@ mod tests {
             "4.jpg",
             "00000003.bin",
         ] {
-            std::fs::write(dir.join(name), b"fixture").unwrap();
+            std::fs::write(dir.join(name), b"GIF89a-fixture").unwrap();
         }
         std::fs::create_dir(dir.join("00000005.bmp")).unwrap();
         assert_eq!(
@@ -320,6 +348,20 @@ mod tests {
         assert!(completed_pages(&dir, 1000).is_err());
     }
 
+    #[test]
+    fn repair_keeps_bad_and_duplicate_files() {
+        let dir=std::env::temp_dir().join(format!("ehv-check-{}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for (f,data) in [("00000001.jpg","html"),("00000002.gif","GIF89a-a"),("00000002.jpg","GIF89a-b"),("00000003.png","")]{
+            std::fs::write(dir.join(f),data).unwrap();
+        }
+        assert_eq!(scan_completed_pages(&dir,3),1);
+        assert!(dir.join("00000001.jpg").exists());
+        assert_eq!(repair_scan(&dir,3).unwrap().len(),1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(),4);
+        assert!(!dir.join("00000001.jpg").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn ext_detection() {
         assert_eq!(detect_image_ext(&[0xFF, 0xD8, 0xFF]), Some("jpg"));

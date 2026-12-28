@@ -68,8 +68,19 @@ fn serve_once() -> (String, std::sync::mpsc::Receiver<String>) {
     (url, rx)
 }
 
+// These loopback tests mutate the same client and retry budget across runtimes.
+fn isolate_client() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ehviewer_windows11_lib::client::client::invalidate_client();
+    ehviewer_windows11_lib::client::dns::set_allow_network_resolve(false);
+    ehviewer_windows11_lib::client::client::set_max_retries(3);
+    guard
+}
+
 #[test]
 fn get_gallery_list_returns_json() {
+    let _guard = isolate_client();
     let (addr, rx) = serve_once();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let result = rt.block_on(async { ehviewer_windows11_lib::client::engine::get_gallery_list(&addr).await })
@@ -138,6 +149,7 @@ fn serve_seq(responses: Vec<(u16, &'static str)>) -> String {
 
 #[test]
 fn get_text_retries_on_503_then_succeeds() {
+    let _guard = isolate_client();
     use ehviewer_windows11_lib::client::client;
     client::set_max_retries(2);
     let addr = serve_seq(vec![(503, "unavailable"), (200, "hello-body")]);
@@ -151,6 +163,7 @@ fn get_text_retries_on_503_then_succeeds() {
 
 #[test]
 fn explicit_limits_are_not_retried_or_sent_to_the_parser() {
+    let _guard = isolate_client();
     use ehviewer_windows11_lib::client::client;
     let rt = tokio::runtime::Runtime::new().unwrap();
     for (status, body, expected) in [(403, "private", "403"), (429, "", "429"),

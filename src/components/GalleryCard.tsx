@@ -11,9 +11,10 @@ interface Props {
   onClick: (item: GalleryItem) => void;
   /** True when this gallery is already in the download queue. */
   queued?: boolean;
+  previouslyDownloaded?: boolean;
 }
 
-export function GalleryCard({ item, onClick, queued = false }: Props) {
+export function GalleryCard({ item, onClick, previouslyDownloaded, queued = false }: Props) {
   const site = useSite();
   const cat = item.category || "unknown";
   // Quick-download feedback: idle | busy | done | error.
@@ -31,7 +32,7 @@ export function GalleryCard({ item, onClick, queued = false }: Props) {
     if (dl !== "idle") return;
     setDl("busy");
     const canonical = galleryUrl(site, item.gid, item.token);
-    downloadStart(item.gid, item.token, item.title, "", item.uploader || "", "", "", item.pages, canonical, item.thumb || "", item.markerSource)
+    downloadStart(item.gid, item.token, item.title, "", item.artist || "", "", item.circle || "", item.pages, canonical, item.thumb || "")
       .then(() => {
         setDl("done");
         setTimeout(() => setDl("idle"), 1600);
@@ -76,9 +77,9 @@ export function GalleryCard({ item, onClick, queued = false }: Props) {
 
   return (
     <>
-      <button type="button" className={item.marked ? "gcard gcard-marked" : "gcard"} onClick={() => onClick(item)}>
+      <button type="button" className={previouslyDownloaded ? "gcard gcard-marked" : "gcard"} onClick={() => onClick(item)}>
       <div className="gcard-thumb">
-        {item.marked && <span className="gcard-marker">★ 上次下载</span>}
+        {previouslyDownloaded && <span className="gcard-marker">✓ 已下载</span>}
         {item.thumb ? (
           <RemoteImg url={item.thumb} alt="" loading="lazy" />
         ) : (

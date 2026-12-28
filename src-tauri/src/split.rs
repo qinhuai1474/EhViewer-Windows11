@@ -16,6 +16,20 @@ pub(crate) struct Volume {
     start: u32,
     name: String,
 }
+pub(crate) mod merge;
+
+fn valid_name(name: &str) -> bool {
+    let key = name.to_uppercase();
+    !(name.is_empty()
+        || name.trim() != name
+        || name.ends_with('.')
+        || name.encode_utf16().count() > 255
+        || name
+            .chars()
+            .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
+        || crate::download::naming::reserved_device(&key))
+}
+
 fn validate(parts: &[Volume], total: u32) -> Result<(), String> {
     if parts.len() < 2 || parts[0].start != 1 {
         return Err("至少拆为两卷，第一页须为 1".into());
@@ -29,21 +43,7 @@ fn validate(parts: &[Volume], total: u32) -> Result<(), String> {
         last = v.start;
         let name = &v.name;
         let key = name.to_uppercase();
-        let base = key.split('.').next().unwrap_or("").trim_end();
-        if name.is_empty()
-            || name.trim() != name
-            || name.ends_with('.')
-            || name.encode_utf16().count() > 255
-            || name
-                .chars()
-                .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
-            || matches!(base, "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$")
-            || ["COM", "LPT"].iter().any(|prefix| {
-                base.strip_prefix(prefix)
-                    .is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
-            })
-            || !names.insert(key)
-        {
+        if !valid_name(name) || !names.insert(key) {
             return Err("文件夹名称无效或重复".into());
         }
     }
@@ -51,6 +51,10 @@ fn validate(parts: &[Volume], total: u32) -> Result<(), String> {
 }
 
 fn inspect(dir: &Path, total: u32) -> Result<Vec<String>, String> {
+    inspect_pages(dir, Some(total), false)
+}
+
+fn inspect_pages(dir: &Path, expected: Option<u32>, strict: bool) -> Result<Vec<String>, String> {
     let mut pages = std::collections::BTreeMap::new();
     for entry in fs::read_dir(dir).map_err(|_| "无法读取下载目录")? {
         let entry = entry.map_err(|_| "目录读取失败")?;
@@ -61,13 +65,15 @@ fn inspect(dir: &Path, total: u32) -> Result<Vec<String>, String> {
         if !IMAGE_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
             continue;
         }
-        let Some(stem) = path.file_stem().and_then(|x| x.to_str()) else {
-            continue;
-        };
-        let Ok(page) = stem.parse::<u32>() else {
-            continue;
-        };
-        if page == 0 || page > total || stem != format!("{page:08}") {
+        let stem = path
+            .file_stem()
+            .and_then(|x| x.to_str())
+            .unwrap_or_default();
+        let page = stem.parse::<u32>().unwrap_or(0);
+        if page == 0 || expected.is_some_and(|total| page > total) || stem != format!("{page:08}") {
+            if strict {
+                return Err("图片页码无效".into());
+            }
             continue;
         }
         if !entry.file_type().is_ok_and(|t| t.is_file())
@@ -77,6 +83,7 @@ fn inspect(dir: &Path, total: u32) -> Result<Vec<String>, String> {
             return Err(format!("第 {page} 页重复或不可用"));
         }
     }
+    let total = expected.unwrap_or(pages.len() as u32);
     for n in 1..=total {
         if !pages.contains_key(&n) {
             return Err(format!("缺少第 {n} 页"));
@@ -154,7 +161,7 @@ pub(crate) struct Source {
     title: String,
 }
 
-fn normal_dir(path: &Path) -> bool {
+pub(crate) fn normal_dir(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
@@ -168,34 +175,62 @@ fn normal_dir(path: &Path) -> bool {
     meta.is_dir() && !meta.is_symlink()
 }
 
+const MERGE_MARKER: &str = ".ehviewer-merge";
+
 fn source(dir: &Path) -> Option<Source> {
+    gallery_source(dir, false)
+}
+
+fn gallery_source(dir: &Path, merging: bool) -> Option<Source> {
     if !normal_dir(dir) {
         return None;
     }
     let marker = dir.join(SPIDER_INFO_FILENAME);
-    if !marker.is_file() || marker.is_symlink() {
+    let local = dir.join(MERGE_MARKER);
+    let (gid, total) = if marker.try_exists().ok()? {
+        if !fs::symlink_metadata(&marker).ok()?.is_file() {
+            return None;
+        }
+        let info = SpiderInfo::read(&marker)?;
+        if info.gid == 0 || info.pages < 1 {
+            return None;
+        }
+        (info.gid, info.pages as u32)
+    } else if local.try_exists().ok()? {
+        let meta = fs::symlink_metadata(&local).ok()?;
+        if !meta.is_file() || meta.len() > 10 {
+            return None;
+        }
+        (0, fs::read_to_string(local).ok()?.parse::<u32>().ok()?)
+    } else if merging {
+        // Older split outputs contain only numbered images, no gallery token.
+        (0, inspect_pages(dir, None, true).ok()?.len() as u32)
+    } else {
         return None;
-    }
-    let info = SpiderInfo::read(&marker)?;
-    if info.pages < 2 || info.gid == 0 {
+    };
+    if total < 1 || (!merging && total < 2) {
         return None;
     }
     let folder = dir.file_name()?.to_str()?.to_owned();
     let label = dir.parent()?.file_name()?.to_str()?.to_owned();
     let title = folder
-        .strip_prefix(&format!("{}-", info.gid))
+        .strip_prefix(&format!("{gid}-"))
         .unwrap_or(&folder)
         .to_owned();
     Some(Source {
         label,
         folder,
-        gid: info.gid,
-        total: info.pages as u32,
+        gid,
+        total,
         title,
     })
 }
 
 fn list(root: &Path) -> Result<Vec<Source>, String> {
+    list_sources(root, false)
+}
+
+fn list_sources(root: &Path, merging: bool) -> Result<Vec<Source>, String> {
     let mut result = Vec::new();
     if !root.exists() {
         return Ok(result);
@@ -212,7 +247,10 @@ fn list(root: &Path) -> Result<Vec<Source>, String> {
             continue;
         };
         for dir in entries.flatten() {
-            if let Some(item) = source(&dir.path()) {
+            if dir.file_name().to_string_lossy().starts_with(".merge-") {
+                continue;
+            }
+            if let Some(item) = gallery_source(&dir.path(), merging) {
                 result.push(item)
             }
         }
@@ -344,7 +382,12 @@ fn delete_verified(
     for (i, ext) in exts.iter().enumerate() {
         fs::remove_file(dir.join(image_filename(i as u32, ext))).map_err(|_| incomplete)?;
     }
-    fs::remove_file(dir.join(SPIDER_INFO_FILENAME)).map_err(|_| incomplete)?;
+    fs::remove_file(dir.join(if gid == 0 {
+        MERGE_MARKER
+    } else {
+        SPIDER_INFO_FILENAME
+    }))
+    .map_err(|_| incomplete)?;
     fs::remove_dir(dir).map_err(|_| incomplete)
 }
 
@@ -368,6 +411,7 @@ pub(crate) async fn split_gallery(
             .into_owned();
         let status = if delete_original.unwrap_or(false) {
             match delete_verified(&dir, gid, &parts, &extensions) {
+                Ok(()) if gid == 0 => "原合集已删除",
                 Ok(()) => match db.get_download(gid) {
                     Ok(Some(record)) if Path::new(&record.dir) == dir => {
                         if db.delete_download(gid).is_err() {

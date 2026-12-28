@@ -4,6 +4,12 @@
 //! State lives in SQLite (mirrors SXJ Dao); the manager translates queue / cancel /
 //! progress into `download-changed` and `download-progress` Tauri events.
 
+mod folders;
+mod rename;
+mod storage;
+mod history;
+use folders::relocate_gallery_dir;
+type DeleteRequest = (bool, tokio::sync::oneshot::Sender<Result<(), String>>);
 pub mod queen;
 pub mod spider;
 pub mod naming;
@@ -37,6 +43,8 @@ pub struct DownloadManager {
     settings: Arc<std::sync::Mutex<Settings>>,
     handle: AppHandle,
     state: TokioMutex<AsyncState>,
+    rename_lock: TokioMutex<()>,
+    rename_preview: std::sync::Mutex<Option<Vec<rename::Action>>>,
     notify: Arc<Notify>,
 }
 
@@ -44,11 +52,11 @@ struct AsyncState {
     queue: VecDeque<u64>,
     running: Option<u64>,
     cancels: HashMap<u64, Arc<AtomicBool>>,
-    /// gid -> target dir for labels changed while the gallery was still
+    deletion: Option<DeleteRequest>,
+    /// gid -> target label for labels changed while the gallery was still
     /// downloading; the move is applied once the active worker completes.
-    pending_moves: HashMap<u64, PathBuf>,
-    /// Gallery-level retry counter so a failed task is retried (up to
-    /// `max_retries`) and the queue still drains to full completion.
+    pending_moves: HashMap<u64, String>,
+    /// Additional queue rounds already granted to each gallery.
     retries: HashMap<u64, u32>,
 }
 
@@ -62,15 +70,47 @@ impl AsyncState {
     }
 }
 
-/// Result of processing one gallery inside the queue loop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GalleryOutcome {
-    /// All pages were downloaded.
-    Done,
-    /// Aborted by the user (pause / delete).
-    Cancelled,
-    /// Some pages failed after per-page retries.
-    Failed,
+impl AsyncState {
+    fn defer_delete(&mut self, gid: u64, erase: bool)
+        -> Option<tokio::sync::oneshot::Receiver<Result<(), String>>> {
+        let cancel = self.cancels.get(&gid)?;
+        cancel.store(true, Ordering::Relaxed);
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.deletion = Some((erase, send));
+        Some(receive)
+    }
+
+    fn settle(&mut self, db: &Db, gid: u64, result: QueenResult, max: u32)
+        -> rusqlite::Result<bool> {
+        let cancelled = self.cancels.get(&gid).is_some_and(|c| c.load(Ordering::Relaxed));
+        let complete = match result {
+            QueenResult::DiskFull { complete } | QueenResult::Done { complete } | QueenResult::SetupFailed { complete } | QueenResult::Failed { complete, .. }
+            | QueenResult::Cancelled { complete } | QueenResult::Restricted { complete, .. } => complete,
+        };
+        let used = self.retries.get(&gid).copied().unwrap_or(0);
+        let state = match result {
+            _ if cancelled && self.queue.contains(&gid) => DownloadState::Wait,
+            _ if cancelled => DownloadState::Paused,
+            QueenResult::Done { .. } => {
+                db.finish_download(gid)?;
+                self.retries.remove(&gid);
+                return Ok(true);
+            }
+            QueenResult::SetupFailed { .. } | QueenResult::Failed { .. }
+                if used < max => DownloadState::Wait,
+            QueenResult::SetupFailed { .. } | QueenResult::Failed { .. } => DownloadState::Failed,
+            _ => DownloadState::Paused,
+        };
+        if state == DownloadState::Wait && !cancelled {
+            db.retry_at_tail(gid, complete, used + 1)?;
+            self.retries.insert(gid, used + 1);
+            self.queue.push_back(gid);
+        } else {
+            db.transition(gid, complete, state)?;
+            self.retries.remove(&gid);
+        }
+        Ok(false)
+    }
 }
 
 impl DownloadManager {
@@ -87,9 +127,12 @@ impl DownloadManager {
                 queue: VecDeque::new(),
                 running: None,
                 cancels: HashMap::new(),
+                deletion: None,
                 pending_moves: HashMap::new(),
                 retries: HashMap::new(),
             }),
+            rename_lock: TokioMutex::new(()),
+            rename_preview: std::sync::Mutex::new(None),
             notify: Arc::new(Notify::new()),
         }
     }
@@ -97,9 +140,31 @@ impl DownloadManager {
     /// Spawns the queue worker and (re)queues any incomplete downloads from disk.
     pub fn start(self: Arc<Self>) {
         let me = self.clone();
+        self.db.configure_index(self.settings.lock().unwrap().download_index_enabled);
         tauri::async_runtime::spawn(async move { me.run_loop().await });
         let me = self.clone();
-        tauri::async_runtime::spawn(async move { me.restore().await });
+        tauri::async_runtime::spawn(async move {
+            me.restore().await;
+            me.refresh_index(false);
+        });
+    }
+
+    pub fn refresh_index(self: &Arc<Self>, force: bool) {
+        let settings = self.settings.lock().unwrap();
+        let revision = self.db.configure_index(settings.download_index_enabled);
+        let root = Self::root_for(&settings);
+        drop(settings);
+        if !self.db.index_active() {
+            self.emit_changed();
+            return;
+        }
+        let me = self.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if history::migrate(&me.db, &root, revision, force).is_err() {
+                if root.exists() { log::warn!("Gallery index scan incomplete"); }
+            }
+            if me.db.current_scan(revision) { me.emit_changed(); }
+        });
     }
 
     /// Adds (or resumes) a gallery download.
@@ -115,13 +180,13 @@ impl DownloadManager {
         total: u32,
         url: String,
         thumb: String,
-        source: Option<crate::db::markers::Source>,
     ) -> Result<(), String> {
         let rec = DownloadRecord {
             gid,
             token,
             title,
             label,
+            artist_from_tag: !artist.trim().is_empty(),
             artist,
             language,
             group,
@@ -132,7 +197,7 @@ impl DownloadManager {
             dir: String::new(),
             url,
         };
-        self.enqueue(gid, Some(rec), source).await
+        self.enqueue(gid, Some(rec)).await
     }
 
     pub(crate) async fn pause_restricted(&self, reason: &'static str) {
@@ -149,14 +214,24 @@ impl DownloadManager {
     }
 
     pub async fn resume_download(&self, gid: u64) -> Result<(), String> {
-        self.enqueue(gid, None, None).await
+        self.enqueue(gid, None).await
     }
 
-    async fn enqueue(&self, gid: u64, new: Option<DownloadRecord>, source: Option<crate::db::markers::Source>) -> Result<(), String> {
+    async fn enqueue(&self, gid: u64, new: Option<DownloadRecord>) -> Result<(), String> {
         {
             let mut st = self.state.lock().await;
             if crate::client::cooldown::active().is_some() {
                 return Err("访问暂停中，请等待倒计时结束后手动继续".into());
+            }
+            if st.running == Some(gid) && st.deletion.is_some() {
+                return Err("正在删除该任务".into());
+            }
+            if st.running == Some(gid) && st.cancels.get(&gid).is_some_and(|c| c.load(Ordering::Relaxed)) {
+                self.db.resume_download(gid).map_err(|_| "无法恢复下载")?;
+                if !st.queue.contains(&gid) { st.queue.push_back(gid); }
+                drop(st);
+                self.emit_changed();
+                return Ok(());
             }
             if st.running == Some(gid) || st.queue.contains(&gid) {
                 return Ok(());
@@ -166,12 +241,6 @@ impl DownloadManager {
                 self.db.upsert_download(&rec).map_err(|e| e.to_string())?;
             } else {
                 self.db.resume_download(gid).map_err(|e| e.to_string())?;
-            }
-            if let Some(src) = source {
-                let settings = self.settings.lock().unwrap();
-                if settings.auto_mark_downloads {
-                    self.db.track_source(settings.site, gid, src).map_err(|_| "无法保存标记来源")?;
-                }
             }
             st.queue.push_back(gid);
         }
@@ -199,12 +268,11 @@ impl DownloadManager {
                 self.db.set_download_state(gid, DownloadState::Paused.as_i32()).map_err(|e| e.to_string())?;
             }
             st.retries.remove(&gid);
+            st.queue.retain(|g| *g != gid);
             if st.running == Some(gid) {
                 if let Some(c) = st.cancels.get(&gid) {
                     c.store(true, Ordering::Relaxed);
                 }
-            } else {
-                st.queue.retain(|g| *g != gid);
             }
         }
         self.emit_changed();
@@ -213,75 +281,46 @@ impl DownloadManager {
 
     /// Removes a download from the DB and (optionally) its files on disk.
     pub async fn delete_download(&self, gid: u64, erase: bool) -> Result<(), String> {
-        {
-            let mut st = self.state.lock().await;
-            if st.running == Some(gid) {
-                if let Some(c) = st.cancels.get(&gid) {
-                    c.store(true, Ordering::Relaxed);
-                }
-            }
-            st.queue.retain(|g| *g != gid);
+        let mut st = self.state.lock().await;
+        if st.running == Some(gid) && st.deletion.is_some() {
+            return Err("正在删除该任务".into());
         }
-        if erase {
-            if let Some(rec) = self.db.get_download(gid).map_err(|e| e.to_string())? {
-                let dir = if !rec.dir.is_empty() {
-                    PathBuf::from(&rec.dir)
-                } else {
-                    gallery_download_path(&self.download_root(), &rec.label, gid, &rec.title)
-                };
-                std::fs::remove_dir_all(&dir).ok();
-            }
+        let rec = self.db.get_download(gid).map_err(|_| "读取记录失败")?;
+        if rec.is_some_and(|r| r.state != DownloadState::Finish.as_i32()) {
+            self.db.set_download_state(gid, DownloadState::Paused.as_i32()).map_err(|_|"暂停任务失败")?;
         }
-        self.db.delete_download(gid).map_err(|e| e.to_string())?;
+        st.queue.retain(|g| *g != gid);
+        st.retries.remove(&gid);
+        st.pending_moves.remove(&gid);
+        // The worker owns cleanup after all page writers have joined.
+        let result = if let Some(receive) = st.defer_delete(gid, erase) {
+            drop(st);
+            receive.await.map_err(|_| "等待下载停止失败")?
+        } else {
+            let result = folders::remove(&self.db, &self.download_root(), gid, erase);
+            drop(st);
+            result
+        };
         self.emit_changed();
-        Ok(())
+        result
     }
 
-    /// Renames a download's label and moves its on-disk folder to the new
-    /// label sub-folder. When the gallery is still downloading the move is
-    /// deferred until the active worker finishes to avoid writing to a path
-    /// that is being relocated beneath it.
     pub async fn relabel_download(&self, gid: u64, label: &str) -> Result<(), String> {
-        let rec = self
-            .db
-            .get_download(gid)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("下载记录不存在: {gid}"))?;
-        let root = self.download_root();
-        let new_dir = gallery_download_path(&root, label, gid, &rec.title);
-        let old_dir = if !rec.dir.is_empty() {
-            PathBuf::from(&rec.dir)
+        let mut st = self.state.lock().await;
+        if st.running == Some(gid) {
+            if st.deletion.is_some() { return Err("正在删除该任务".into()); }
+            st.pending_moves.insert(gid, label.into());
         } else {
-            gallery_download_path(&root, &rec.label, gid, &rec.title)
-        };
-        let active = DownloadState::from_i32(rec.state) == DownloadState::Download;
-
-        if active {
-            self.db
-                .relabel_download(gid, label)
-                .map_err(|e| e.to_string())?;
-            if old_dir != new_dir && old_dir.is_dir() {
-                self.state.lock().await.pending_moves.insert(gid, new_dir);
-            }
-        } else {
-            if old_dir != new_dir
-                && old_dir.is_dir()
-                && !self.move_gallery_folder(gid, &old_dir, &new_dir)
-            {
-                return Err(format!("无法移动下载目录: {}", old_dir.display()));
-            }
-            self.db
-                .relabel_download(gid, label)
-                .map_err(|e| e.to_string())?;
+            folders::relabel(&self.db, &self.download_root(), gid, label)?;
         }
+        drop(st);
         self.emit_changed();
         Ok(())
     }
 
     /// Returns the full download list.
     pub fn list_downloads(&self) -> Result<Vec<DownloadDto>, String> {
-        let recs = self.db.list_downloads().map_err(|e| e.to_string())?;
-        Ok(recs.iter().map(DownloadDto::from).collect())
+        self.db.download_dtos().map_err(|e| e.to_string())
     }
 
     /// Archives every finished item still in the default label. Safe to call
@@ -301,196 +340,32 @@ impl DownloadManager {
         Ok(archived)
     }
 
-    /// Recursively scans the configured root for marked `<gid>-<title>` folders
-    /// and renames them to `[Author] Title`. Queued galleries use DB metadata and
-    /// are removed from the queue after success; off-queue galleries use their
-    /// folder title and are renamed in place. Files always stay on disk.
-    /// `preview = true` performs no filesystem or database writes.
     pub async fn rename_dirs(&self, preview: bool) -> Result<naming::RenameReport, String> {
-        let mut report = naming::RenameReport::default();
-        let root = self.rename_scan_root();
-        if !root.is_dir() {
-            return Ok(report);
+        let _serial = self.rename_lock.lock().await;
+        let settings = self.settings.lock().unwrap().clone();
+        let db = self.db.clone();
+        let plan = tokio::task::spawn_blocking(move || rename::plan(&db, &settings))
+            .await.map_err(|_| "扫描失败")??;
+        if preview {
+            *self.rename_preview.lock().unwrap() = Some(plan.moves);
+            return Ok(plan.report);
         }
-        let recs = self.db.list_downloads().map_err(|e| e.to_string())?;
-        let by_gid: HashMap<u64, &DownloadRecord> = recs.iter().map(|r| (r.gid, r)).collect();
-        let terms = self.rename_filter_terms();
-        let mut used = HashSet::new();
-        self.scan_for_rename(&root, &by_gid, &terms, &mut used, &mut report, preview);
-        if !preview && report.renamed > 0 {
-            self.emit_changed();
+        let expected = self.rename_preview.lock().unwrap().take();
+        if expected.as_ref() != Some(&plan.moves) {
+            return Err("目录或任务已变化，请重新扫描预览".into());
         }
+        let mut report = plan.report;
+        for action in plan.moves {
+            let state = self.state.lock().await;
+            action.apply(&self.db, state.running, &mut report);
+        }
+        if report.renamed > 0 { self.emit_changed(); }
         Ok(report)
-    }
-
-    // ----- internal helpers -----
-
-    /// The directory the rename tool operates on: the fixed `rename_scan_dir`
-    /// when set, otherwise the download root.
-    fn rename_scan_root(&self) -> PathBuf {
-        let scan = self.settings.lock().unwrap().rename_scan_dir.clone();
-        if !scan.trim().is_empty() {
-            PathBuf::from(scan)
-        } else {
-            self.download_root()
-        }
-    }
-
-    /// The effective tag blocklist: user-configured terms when present, otherwise
-    /// the built-in defaults.
-    fn rename_filter_terms(&self) -> Vec<String> {
-        let terms = self.settings.lock().unwrap().rename_filter_terms.clone();
-        if terms.is_empty() {
-            naming::default_filter_terms()
-        } else {
-            terms
-        }
-    }
-
-    fn scan_for_rename(
-        &self,
-        dir: &Path,
-        by_gid: &HashMap<u64, &DownloadRecord>,
-        terms: &[String],
-        used: &mut HashSet<String>,
-        report: &mut naming::RenameReport,
-        preview: bool,
-    ) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_dir())
-            .collect();
-        paths.sort();
-        for p in paths {
-            let name = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default()
-                .to_string();
-            if let Some((gid, folder_title)) = naming::parse_old_folder_name(&name) {
-                // A folder is only a renameable gallery if it carries the
-                // `.ehviewer` index; anything else with a gid-like name is left
-                // strictly untouched (and not recursed into) so renames never
-                // spill into unrelated directories.
-                if p.join(SPIDER_INFO_FILENAME).is_file() {
-                    self.rename_one(
-                        &p,
-                        gid,
-                        folder_title,
-                        by_gid,
-                        terms,
-                        used,
-                        report,
-                        preview,
-                    );
-                }
-            } else {
-                self.scan_for_rename(&p, by_gid, terms, used, report, preview);
-            }
-        }
-    }
-
-    fn rename_one(
-        &self,
-        p: &Path,
-        gid: u64,
-        folder_title: &str,
-        by_gid: &HashMap<u64, &DownloadRecord>,
-        terms: &[String],
-        used: &mut HashSet<String>,
-        report: &mut naming::RenameReport,
-        preview: bool,
-    ) {
-        let old_name = p
-            .file_name()
-            .map(|f| f.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let rec = by_gid.get(&gid).copied();
-        if let Some(rec) = rec {
-            if matches!(
-                DownloadState::from_i32(rec.state),
-                DownloadState::Wait | DownloadState::Download
-            ) {
-                self.push_report(report, gid, old_name, String::new(), "skipped", Some("下载中，跳过"));
-                return;
-            }
-        }
-        let (title, artist, language) = rename_source(folder_title, rec);
-        match naming::plan_rename(title, artist, language, terms) {
-            Err(skip) => {
-                self.push_report(
-                    report,
-                    gid,
-                    old_name,
-                    String::new(),
-                    "skipped",
-                    Some(&skip.to_string()),
-                );
-            }
-            Ok(new_name) => {
-                let parent = p.parent().unwrap_or(p);
-                let mut candidate = new_name.clone();
-                let mut n = 0u64;
-                while used.contains(&candidate) || parent.join(&candidate).exists() {
-                    n += 1;
-                    candidate = format!("{} {}", new_name, n);
-                }
-                used.insert(candidate.clone());
-                if preview {
-                    self.push_report(report, gid, old_name, candidate, "renamed", None);
-                } else {
-                    let new_path = parent.join(&candidate);
-                    match std::fs::rename(p, &new_path) {
-                        Ok(()) => {
-                            if rec.is_some() {
-                                let _ = self.db.set_download_dir(gid, &new_path.to_string_lossy());
-                                let _ = self.db.delete_download(gid);
-                            }
-                            self.push_report(report, gid, old_name, candidate, "renamed", None);
-                        }
-                        Err(e) => self.push_report(
-                            report,
-                            gid,
-                            old_name,
-                            candidate,
-                            "failed",
-                            Some(&format!("重命名失败：{e}")),
-                        ),
-                    }
-                }
-            }
-        }
-    }
-
-    fn push_report(
-        &self,
-        report: &mut naming::RenameReport,
-        gid: u64,
-        old_name: String,
-        new_name: String,
-        status: &str,
-        reason: Option<&str>,
-    ) {
-        report.entries.push(naming::RenameEntry {
-            gid,
-            old_name,
-            new_name,
-            status: status.to_string(),
-            reason: reason.map(str::to_string),
-        });
-        match status {
-            "renamed" => report.renamed += 1,
-            "skipped" => report.skipped += 1,
-            _ => report.failed += 1,
-        }
     }
 
     /// Single background worker: pulls the next waiting gallery in FIFO order,
     /// runs it to completion, then rests the configured interval before the next
-    /// task. A gallery that fails is re-queued (auto-retry) up to `max_retries`
+    /// task. Incomplete galleries return to the tail up to `queue_retries`
     /// so the whole queue drains to completion; once a task exceeds its limit it
     /// is dropped and the worker advances. The loop only idles when empty.
     async fn run_loop(&self) {
@@ -507,51 +382,84 @@ impl DownloadManager {
                 st.running = Some(gid);
                 gid
             };
-            let outcome = self.run_gallery(gid, cancel).await;
+            let rounds = self.settings.lock().unwrap().queue_retries;
+            let result = self.run_gallery(gid, cancel.clone()).await;
             {
                 let mut st = self.state.lock().await;
+                if matches!(&result, QueenResult::Restricted { .. } | QueenResult::DiskFull { .. }) {
+                    for id in st.pause_queue() {
+                        if id != gid && self.db.set_download_state(id, DownloadState::Paused.as_i32()).is_err() {
+                            log::warn!("Failed to pause queued task");
+                        }
+                    }
+                    if let QueenResult::Restricted{reason,..}=&result {
+                        let _ = self.handle.emit("download-restricted", *reason);
+                    } else {
+                        let _ = self.handle.emit("download-error", "下载磁盘空间不足，队列已暂停。请释放空间后手动继续（预留 128 MiB）");
+                    }
+                }
+                let done = st.settle(&self.db, gid, result, rounds)
+                    .unwrap_or_else(|_| {
+                        st.queue.retain(|id| *id != gid);
+                        st.retries.remove(&gid);
+                        let _ = self.db.set_download_state(gid, DownloadState::Paused.as_i32());
+                        let _ = self.handle.emit("download-error", "保存任务状态失败，请检查存储空间");
+                        false
+                    });
+                let root = self.download_root();
+                if let Some((erase, send)) = st.deletion.take() {
+                    let _ = send.send(folders::remove(&self.db, &root, gid, erase));
+                } else {
+                    let mut label = st.pending_moves.remove(&gid);
+                    if done {
+                        if let Ok(Some(rec)) = self.db.get_download(gid) {
+                            if !crate::background::hidden(&self.handle) {
+                                let _ = self.handle.emit(EV_DOWNLOAD_PROGRESS,
+                                    serde_json::json!({"gid":gid,"complete":rec.total,"total":rec.total}));
+                            }
+                            if label.is_none() && self.archive_completed_enabled() && should_archive_completed(&rec) {
+                                label = Some(ARCHIVED_LABEL.into());
+                            }
+                        }
+                    }
+                    if let Some(label) = label {
+                        if let Err(message) = folders::relabel(&self.db, &root, gid, &label) {
+                            let _ = self.handle.emit("download-error", message);
+                        }
+                    }
+                }
                 st.running = None;
                 st.cancels.remove(&gid);
-                if outcome != GalleryOutcome::Failed {
-                    // Success/cancel resets the gallery-level retry counter so a
-                    // later manual resume starts from a clean slate.
-                    st.retries.remove(&gid);
-                }
             }
-            self.apply_pending_move(gid).await;
-
+            self.emit_changed();
             let interval = self.download_interval();
-            if outcome == GalleryOutcome::Failed && self.maybe_requeue(gid).await {
-                // Re-queued for retry: space it out, then signal the loop.
-                if !interval.is_zero() {
-                    tokio::time::sleep(interval).await;
-                }
-                self.notify.notify_one();
-                continue;
-            }
-            // Between consecutive downloads (and before the next task) rest the
-            // configured interval, unless the task was cancelled by the user.
-            if outcome != GalleryOutcome::Cancelled && !interval.is_zero() {
+            if !cancel.load(Ordering::Relaxed) && !interval.is_zero() {
                 tokio::time::sleep(interval).await;
             }
             self.notify.notify_one();
         }
     }
 
-    async fn run_gallery(&self, gid: u64, cancel: Arc<AtomicBool>) -> GalleryOutcome {
-        let Some(rec) = self.db.get_download(gid).ok().flatten() else {
-            return GalleryOutcome::Failed;
+    async fn run_gallery(&self, gid: u64, cancel: Arc<AtomicBool>) -> QueenResult {
+        let (rec, dir) = {
+            let _guard = self.state.lock().await;
+            let Some(mut rec) = self.db.get_download(gid).ok().flatten() else {
+                return QueenResult::Cancelled { complete: 0 };
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return QueenResult::Cancelled { complete: rec.complete };
+            }
+            rec.total = rec.total.max(1);
+            let dir = gallery_download_path(&self.download_root(), &rec.label, gid, &rec.title);
+            if let Err(e)=std::fs::create_dir_all(&dir).and_then(|_|storage::ensure(&dir,0)){
+                if storage::full(&e){return QueenResult::DiskFull{complete:rec.complete}}
+                return QueenResult::SetupFailed{complete:rec.complete};
+            }
+            if self.db.begin_task(gid, &dir.to_string_lossy(), rec.total).is_err() {
+                return QueenResult::SetupFailed { complete: rec.complete };
+            }
+            (rec, dir)
         };
-        let root = self.download_root();
-        let dir = gallery_download_path(&root, &rec.label, gid, &rec.title);
-        if std::fs::create_dir_all(&dir).is_err() {
-            let _ = self.db.set_download_state(gid, DownloadState::Failed.as_i32());
-            self.emit_changed();
-            return GalleryOutcome::Failed;
-        }
-        let _ = self.db.set_download_dir(gid, &dir.to_string_lossy());
-        let _ = self.db.set_download_total(gid, rec.total.max(1));
-        let _ = self.db.set_download_state(gid, DownloadState::Download.as_i32());
         self.emit_changed();
 
         let fetch: Arc<dyn ImageFetcher> =
@@ -564,6 +472,7 @@ impl DownloadManager {
 
         let db = self.db.clone();
         let handle = self.handle.clone();
+        let reports = db.clone();
         let queen = SpiderQueen::new(
             rec.total,
             self.download_threads(),
@@ -573,9 +482,16 @@ impl DownloadManager {
             fetch,
             cancel,
         )
+        .with_previous(rec.complete)
         .with_lookahead(self.settings.lock().unwrap().download_lookahead)
+        .with_report(Arc::new(move |page, failure| {
+            if reports.report_page(gid, page, failure).is_err() {
+                log::warn!("Failed to update page status");
+            }
+        }))
         .on_page(move |complete, total| {
-            let _ = db.set_download_progress(gid, complete);
+            if complete < total && db.set_download_progress(gid, complete).is_err() { log::warn!("Progress update failed"); }
+            if crate::background::hidden(&handle) { return; }
             // Per-page progress is delivered via the lightweight event only;
             // the full-list `download-changed` event fires on real state changes
             // (start/stop/delete/finish) via `emit_changed`.
@@ -586,100 +502,57 @@ impl DownloadManager {
         });
 
         let result = queen.run().await;
-        let total = rec.total;
-
-        let outcome = match result {
-            QueenResult::Done { complete } => {
-                let info = SpiderInfo {
-                    gid,
-                    token: rec.token,
-                    pages: total as i32,
-                    ..Default::default()
-                };
-                let _ = info.write(&dir.join(SPIDER_INFO_FILENAME));
-                let _ = self.db.set_download_progress(gid, complete);
-                let mark = self.settings.lock().unwrap().auto_mark_downloads;
-                if self.db.finish_and_mark(gid, mark).is_err() {
-                    log::warn!("Failed to update search marker");
-                    let _ = self.db.set_download_state(gid, DownloadState::Finish.as_i32());
-                }
-                let archive_on_finish = self
-                    .db
-                    .get_download(gid)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|r| should_archive_completed(&r));
-                if self.archive_completed_enabled() && archive_on_finish {
-                    if let Err(e) = self.relabel_download(gid, ARCHIVED_LABEL).await {
-                        log::warn!("failed to archive completed download {}: {}", gid, e);
-                    }
-                }
-                GalleryOutcome::Done
-            }
-            QueenResult::Restricted { complete, reason } => {
-                let _ = self.db.set_download_progress(gid, complete);
-                self.pause_restricted(reason).await;
-                GalleryOutcome::Cancelled
-            }
-            QueenResult::Cancelled { complete } => {
-                let _ = self.db.set_download_progress(gid, complete);
-                // Paused: keep progress, resumable via start_download.
-                let _ = self.db.set_download_state(gid, DownloadState::Paused.as_i32());
-                GalleryOutcome::Cancelled
-            }
-            QueenResult::Failed { complete, .. } => {
-                let _ = self.db.set_download_progress(gid, complete);
-                let _ = self.db.set_download_state(gid, DownloadState::Failed.as_i32());
-                GalleryOutcome::Failed
-            }
-        };
-        if outcome == GalleryOutcome::Done {
-            let _ = self.handle.emit(
-                EV_DOWNLOAD_PROGRESS,
-                serde_json::json!({ "gid": gid, "complete": total, "total": total }),
-            );
+        if matches!(result, QueenResult::Done { .. }) {
+            let info = SpiderInfo { gid, token: rec.token, pages: rec.total as i32, ..Default::default() };
+            let _ = info.write(&dir.join(SPIDER_INFO_FILENAME));
         }
-        self.emit_changed();
-        outcome
+        result
     }
 
-    /// Re-queues incomplete galleries saved in WAIT/DOWNLOAD/FAILED on startup,
-    /// and re-syncs their complete count from disk.
+    pub async fn reorder(&self,gid:u64,action:&str,target:Option<u64>)->Result<(),String>{
+        let mut st=self.state.lock().await;
+        let mut next=st.queue.clone();
+        let i=next.iter().position(|v|*v==gid).ok_or("仅能调整等待任务")?;
+        let j=match action {
+            "first"=>0,"last"=>next.len()-1,"up"=>i.saturating_sub(1),"down"=>(i+1).min(next.len()-1),
+            "move"=>next.iter().position(|v|Some(*v)==target).ok_or("目标任务已变化")?,
+            _=>return Err("无效操作".into())
+        };
+        next.remove(i);
+        next.insert(j,gid);
+        self.db.save_order(&next).map_err(|_|"队列保存失败")?;
+        st.queue=next;
+        drop(st);
+        self.emit_changed();
+        Ok(())
+    }
+
     async fn restore(&self) {
-        self.migrate_flat_dirs().await;
+        { let _guard = self.state.lock().await; self.migrate_flat_dirs().await; }
         let recs = self.db.list_downloads().unwrap_or_default();
         let mut any = false;
         for rec in &recs {
             let st = DownloadState::from_i32(rec.state);
-            if rec.total == 0 || rec.complete >= rec.total {
+            if rec.total == 0 {
                 continue;
             }
-            if !matches!(
-                st,
-                DownloadState::Wait | DownloadState::Download | DownloadState::Failed
-            ) {
+            if !should_restore(st) {
                 continue;
             }
-            let complete = if rec.dir.is_empty() {
-                rec.complete
-            } else {
-                spider::scan_completed_pages(&PathBuf::from(&rec.dir), rec.total)
-            };
-            let _ = self.db.set_download_progress(rec.gid, complete);
-            if complete < rec.total {
-                let mut q = self.state.lock().await;
-                if !matches!(self.db.get_download(rec.gid), Ok(Some(r)) if r.state == rec.state) {
-                    continue;
-                }
-                if crate::client::cooldown::active().is_some() {
-                    let _ = self.db.set_download_state(rec.gid, DownloadState::Paused.as_i32());
-                    continue;
-                }
-                let _ = self.db.set_download_state(rec.gid, DownloadState::Wait.as_i32());
-                if !q.queue.contains(&rec.gid) && q.running != Some(rec.gid) {
-                    q.queue.push_back(rec.gid);
-                    any = true;
-                }
+            // The worker verifies the actual files once before scheduling any pages.
+            let complete = rec.complete;
+            let mut q = self.state.lock().await;
+            if q.running == Some(rec.gid) || q.queue.contains(&rec.gid)
+                || !matches!(self.db.get_download(rec.gid), Ok(Some(r)) if r.state == rec.state) {
+                continue;
+            }
+            let state = if crate::client::cooldown::active().is_some() {
+                DownloadState::Paused
+            } else { DownloadState::Wait };
+            if self.db.transition(rec.gid, complete, state).is_ok() && state == DownloadState::Wait {
+                q.retries.insert(rec.gid,self.db.rounds(rec.gid).unwrap_or(0));
+                q.queue.push_back(rec.gid);
+                any = true;
             }
         }
         if any {
@@ -711,34 +584,8 @@ impl DownloadManager {
                 PathBuf::from(&rec.dir)
             };
             if is_flat_under(&root, &old) && old.is_dir() {
-                self.move_gallery_folder(rec.gid, &old, &target);
+                relocate_gallery_dir(&self.db, rec.gid, &old, &target);
             }
-        }
-    }
-
-    /// Applies a deferred label move recorded while a gallery was downloading
-    /// (safe now that that gallery is no longer being written to).
-    async fn apply_pending_move(&self, gid: u64) {
-        let new_dir = self.state.lock().await.pending_moves.remove(&gid);
-        if let Some(new_dir) = new_dir {
-            if let Some(rec) = self.db.get_download(gid).ok().flatten() {
-                if !rec.dir.is_empty() {
-                    let old = PathBuf::from(&rec.dir);
-                    if old != new_dir && self.move_gallery_folder(gid, &old, &new_dir) {
-                        self.emit_changed();
-                    }
-                }
-            }
-        }
-    }
-
-    /// Renames a gallery folder (creating the destination parent) and keeps the
-    /// stored `dir` in sync. Returns whether a move actually happened.
-    fn move_gallery_folder(&self, gid: u64, old: &Path, new: &Path) -> bool {
-        if relocate_gallery_dir(&self.db, gid, old, new) {
-            true
-        } else {
-            false
         }
     }
 
@@ -791,38 +638,16 @@ impl DownloadManager {
         Duration::from_secs(self.settings.lock().unwrap().download_interval_secs)
     }
 
-    /// Increments the gallery-level retry counter for `gid`. While the count is
-    /// within the configured `max_retries` the gallery is re-queued at the FIFO
-    /// tail and `true` is returned; past the limit its counter is cleared and
-    /// `false` is returned (the download stays in the DB as `Failed`).
-    async fn maybe_requeue(&self, gid: u64) -> bool {
-        let mut st = self.state.lock().await;
-        let max = self.max_retries();
-        if !matches!(self.db.get_download(gid), Ok(Some(r)) if r.state == DownloadState::Failed.as_i32()) {
-            return false;
-        }
-        let n = st.retries.entry(gid).or_insert(0);
-        *n += 1;
-        if may_retry(*n, max) {
-            if !st.queue.contains(&gid) {
-                st.queue.push_back(gid);
-            }
-            true
-        } else {
-            st.retries.remove(&gid);
-            false
-        }
-    }
-
-    fn emit_changed(&self) {
-        let list = self.list_downloads().unwrap_or_default();
+    pub(crate) fn emit_changed(&self) {
+        if crate::background::hidden(&self.handle) { return; }
+        let Ok(list) = self.list_downloads() else { return };
         let _ = self.handle.emit(EV_DOWNLOAD_CHANGED, list);
     }
 }
 
-/// Whether attempt `n` (1-based) is still permitted under `max` allowed retries.
-fn may_retry(attempt: u32, max: u32) -> bool {
-    attempt <= max
+// Restart must not grant an exhausted or manually paused task another budget.
+fn should_restore(state: DownloadState) -> bool {
+    matches!(state, DownloadState::Wait | DownloadState::Download)
 }
 
 /// True when `path` sits directly under `root` (the old flat layout) rather
@@ -848,7 +673,9 @@ fn rename_source<'a>(
     match rec {
         Some(rec) => (
             rec.title.as_str(),
-            opt_str(rec.artist.as_str()),
+            // Older versions also stored uploader names here. Never infer
+            // authorship from an unverified legacy value.
+            opt_str(&rec.artist).filter(|_| rec.artist_from_tag).or_else(|| opt_str(&rec.group)),
             opt_str(rec.language.as_str()),
         ),
         None => (folder_title, None, None),
@@ -862,20 +689,6 @@ fn should_archive_completed(rec: &DownloadRecord) -> bool {
 /// Moves the gallery folder `old` -> `new` (creating `new`'s parent) and, on
 /// success, updates the stored download `dir`. Must be called while the gallery
 /// is not being written to, to avoid racing the active spider.
-fn relocate_gallery_dir(db: &Db, gid: u64, old: &Path, new: &Path) -> bool {
-    if old == new || !old.is_dir() {
-        return false;
-    }
-    if let Some(parent) = new.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    let moved = std::fs::rename(old, new).is_ok();
-    if moved {
-        let _ = db.set_download_dir(gid, &new.to_string_lossy());
-    }
-    moved
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -887,7 +700,8 @@ mod tests {
             queue: VecDeque::from([2, 3]),
             running: Some(1),
             cancels: HashMap::from([(1, cancel.clone())]),
-            pending_moves: HashMap::from([(1, PathBuf::from("sample"))]),
+            deletion: None,
+            pending_moves: HashMap::from([(1, "sample".into())]),
             retries: HashMap::from([(2, 1)]),
         };
         assert_eq!(state.pause_queue(), [1, 2, 3]);
@@ -896,15 +710,6 @@ mod tests {
         assert!(state.pending_moves.contains_key(&1));
     }
 
-    #[test]
-    fn gallery_retry_gates_on_max_retries() {
-        // 0 = no retries: the very first failure is the end of the line.
-        assert!(!may_retry(1, 0));
-        // Up to `max` retries are allowed after the initial failure.
-        assert!(may_retry(1, 3));
-        assert!(may_retry(3, 3));
-        assert!(!may_retry(4, 3));
-    }
 
     #[test]
     fn interval_helper_reads_configurable_setting() {
@@ -921,7 +726,7 @@ mod tests {
             token: String::new(),
             title: "Gal".into(),
             label: String::new(),
-            artist: String::new(),
+            artist_from_tag: false, artist: String::new(),
             language: String::new(),
             group: String::new(),
             thumb: String::new(),
@@ -954,6 +759,7 @@ mod tests {
             token: String::new(),
             title: "DB Title".into(),
             label: String::new(),
+            artist_from_tag: true,
             artist: "DB Artist".into(),
             language: "chinese".into(),
             group: String::new(),
@@ -988,7 +794,7 @@ mod tests {
             token: String::new(),
             title: "Gal".into(),
             label: String::new(),
-            artist: String::new(),
+            artist_from_tag: false, artist: String::new(),
             language: String::new(),
             group: String::new(),
             thumb: String::new(),
@@ -1015,3 +821,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 }
+
+#[cfg(test)]
+mod lifecycle_tests;

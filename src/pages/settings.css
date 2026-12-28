@@ -366,3 +366,22 @@
   opacity: 0.5;
   cursor: not-allowed;
 }
+
+.rn-group { border-bottom: 1px solid var(--color-border); padding: 9px 0; }
+.rn-group summary { font-size: 14px; cursor: pointer; }
+.rn-group summary span { color: var(--color-text-dim); float: right; font-variant-numeric: tabular-nums; }
+.rn-group[open] summary { color: var(--color-accent); margin-bottom: 10px; }
+.rn-group .rn-terms:not(:empty) { margin-top: 8px; }
+
+.rn-library { border: 0; min-width: 0; margin: 0; padding: 0; }
+.rn-rule {
+  display: grid;
+  grid-template-columns: 6em minmax(0, 1fr) auto;
+  gap: 10px;
+  padding: 9px 0;
+  border-top: 1px solid var(--color-border);
+  font-size: 13px;
+}
+.rn-rule code { display: block; overflow-wrap: anywhere; user-select: text; }
+.rn-rule button { align-self: start; color: inherit; background: none; border: 0; cursor: pointer; }
+.rn-library [role=alert] { color: var(--color-danger, #df5656); }

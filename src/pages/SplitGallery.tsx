@@ -13,7 +13,7 @@ const valid = (starts: number[], total: number) => starts[0] === 1 &&
 
 type Source = { gid: number; total: number; folder: string; label: string; title: string };
 
-export function SplitPicker({back}: {back: () => void}) {
+export function SplitPicker({back, merge}: {back: () => void; merge: boolean}) {
   const [items, setItems] = useState<Source[]>([]);
   const [label, setLabel] = useState("已完成");
   const [query, setQuery] = useState("");
@@ -23,16 +23,18 @@ export function SplitPicker({back}: {back: () => void}) {
   useEffect(() => {
     let alive = true;
     setStatus("扫描中…");
-    invoke<Source[]>("split_sources").then(rows => {
+    invoke<Source[]>(merge ? "merge_sources" : "split_sources").then(rows => {
       if (!alive) return;
       setItems(rows);
       setStatus("");
     }).catch(e => { if (alive) setStatus(String(e)); });
     return () => { alive = false; };
-  }, [revision]);
+  }, [revision, merge]);
   if (current) return <SplitGallery item={current} back={() => {setCurrent(undefined); refresh(r=>r+1)}} />;
   const labels = Array.from(new Set(["已完成", "默认", ...items.map(i => i.label)]));
   const rows = items.filter(i => i.label === label && i.folder.toLowerCase().includes(query.trim().toLowerCase()));
+  if (merge) return <MergeGallery key={revision} {...{back, rows, labels, label, query, status, setLabel, setQuery}}
+    refresh={() => refresh(r => r + 1)} />;
   return <div className="split-ui">
     <header><button onClick={back}>← 设置</button><h1>画廊拆分</h1>
       <button className="push" onClick={()=>refresh(r=>r+1)}>刷新</button></header>
@@ -41,7 +43,7 @@ export function SplitPicker({back}: {back: () => void}) {
         <select aria-label="下载目录" value={label} onChange={e=>{setLabel(e.target.value);setQuery("")}}>
           {labels.map(l=><option key={l}>{l}</option>)}
         </select>
-        <input style={{flex:1}} placeholder="搜索文件夹" value={query} onChange={e=>setQuery(e.target.value)}/>
+        <input style={{flex:1}} autoComplete="off" spellCheck={false} placeholder="搜索文件夹" value={query} onChange={e=>setQuery(e.target.value)}/>
         <small>{rows.length} 项</small>
       </div>
       {status || !rows.length ? <p className="group dim">{status || "未找到可拆分的画廊"}</p> :
@@ -202,16 +204,7 @@ function ThumbPicker({item, pages, change}: {
         try {
           const bytes = await invoke<ArrayBuffer>("split_thumbnail", {label, folder, gid, total, page});
           if (!active) return;
-          const bitmap = await createImageBitmap(new Blob([bytes]));
-          try {
-            if (!active) return;
-            const ratio = Math.min(1, 260 / bitmap.width, 320 / bitmap.height);
-            const canvas = document.createElement("canvas");
-            canvas.width = Math.max(1, Math.round(bitmap.width * ratio));
-            canvas.height = Math.max(1, Math.round(bitmap.height * ratio));
-            canvas.getContext("2d")!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-            thumb = canvas.toDataURL("image/png");
-          } finally { bitmap.close(); }
+          thumb = await thumbnail(bytes, 260, 320);
         } catch { /* Show an unavailable tile without interrupting the other pages. */ }
         if (active) setImages(old => ({...old, [page]: thumb}));
       }
@@ -249,4 +242,174 @@ function ThumbPicker({item, pages, change}: {
         </button>)}
     </div>
   </>;
+}
+
+
+async function thumbnail(bytes: ArrayBuffer, width: number, height: number) {
+  const bitmap = await createImageBitmap(new Blob([bytes]));
+  try {
+    const ratio = Math.min(1, width / bitmap.width, height / bitmap.height);
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * ratio));
+    canvas.height = Math.max(1, Math.round(bitmap.height * ratio));
+    canvas.getContext("2d")!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL("image/png");
+  } finally { bitmap.close(); }
+}
+
+// One bounded cache per merge screen, shared by both lists.
+function createCovers() {
+  const cache = new Map<string, Promise<string>>();
+  const waiting: (() => void)[] = [];
+  let running = 0;
+  return (item: Source) => {
+    const {label, folder} = item;
+    const key = label + "/" + folder;
+    const cached = cache.get(key);
+    if (cached) return cached;
+    const request = (async () => {
+      if (running >= 2) await new Promise<void>(resolve => waiting.push(resolve));
+      else running++;
+      try {
+        const bytes = await invoke<ArrayBuffer>("merge_cover", {label, folder});
+        return await thumbnail(bytes, 120, 160);
+      } catch { return ""; }
+      finally {
+        const next = waiting.shift();
+        if (next) next(); else running--;
+      }
+    })();
+    cache.set(key, request);
+    if (cache.size > 64) cache.delete(cache.keys().next().value!);
+    return request;
+  };
+}
+
+function MergeCover({item, load}: {item: Source; load: ReturnType<typeof createCovers>}) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const [src, setSrc] = useState<string>();
+  useEffect(() => {
+    let generation = 0;
+    const observer = new IntersectionObserver(([entry]) => {
+      const current = ++generation;
+      if (!entry.isIntersecting) { setSrc(undefined); return; }
+      void load(item).then(url => { if (current === generation) setSrc(url); });
+    }, {root: ref.current!.closest(".merge-list"), rootMargin: "100px"});
+    observer.observe(ref.current!);
+    return () => { generation++; observer.disconnect(); };
+  }, [item, load]);
+  return <span className="merge-cover" ref={ref} aria-hidden="true">
+    {src ? <img src={src} alt="" /> : src === "" ? "无封面" : "…"}
+  </span>;
+}
+
+function MergeGallery({back, rows, labels, label, query, status, setLabel, setQuery, refresh}: {
+  back: () => void; rows: Source[]; labels: string[]; label: string; query: string; status: string;
+  setLabel: (s: string) => void; setQuery: (s: string) => void; refresh: () => void;
+}) {
+  const [loadCover] = useState(createCovers);
+  useEffect(() => {
+    const mode = (active: boolean) => invoke("merge_input_mode", {active}).catch(() => {});
+    void mode(true);
+    return () => { void mode(false); };
+  }, []);
+  const [selected, setSelected] = useState<Source[]>([]);
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [output, setOutput] = useState("");
+  const confirm = useRef<HTMLDialogElement>(null);
+  const order = new Map(selected.map((s, i) => [s.folder, i + 1]));
+  let total = 0;
+  const ranges = selected.map(item => {
+    const start = total + 1;
+    total += item.total;
+    return start === total ? String(start) : start + "–" + total;
+  });
+  const update = (next: Source[]) => {
+    setSelected(next);
+    setError("");
+    setOutput("");
+  };
+  const toggle = (item: Source) => {
+    if (order.has(item.folder)) update(selected.filter(s => s.folder !== item.folder));
+    else {
+      if (!name && !selected.length) setName(item.title.slice(0, 250) + " 合集");
+      update([...selected, item]);
+    }
+  };
+  const move = (i: number, step: number) => {
+    const next = [...selected];
+    [next[i], next[i + step]] = [next[i + step], next[i]];
+    update(next);
+  };
+  const submit = async () => {
+    confirm.current?.close();
+    setBusy(true);
+    setError("");
+    try {
+      setOutput(await invoke<string>("merge_gallery", {
+        label, name, inputs: selected.map(({folder, total, gid}) => ({folder, total, gid})),
+      }));
+    } catch (e) { setError(String(e)); }
+    finally { setBusy(false); }
+  };
+  return <div className="split-ui">
+    <header>
+      <button disabled={busy} onClick={back}>← 设置</button><h1>画廊合并</h1>
+      <button disabled={busy} className="push" onClick={refresh}>刷新</button>
+    </header>
+    <div className="merge-cols">
+      <section>
+        <div className="head">
+          <select aria-label="下载目录" disabled={busy} value={label} onChange={e => {
+            setLabel(e.target.value); setQuery(""); update([]); setName("");
+          }}>{labels.map(l => <option key={l}>{l}</option>)}</select>
+          <input style={{flex:1}} autoComplete="off" spellCheck={false} placeholder="搜索文件夹" value={query} onChange={e=>setQuery(e.target.value)} />
+        </div>
+        <div className="merge-list">
+          {status || !rows.length ? <p className="group dim">{status || "未找到可合并的文件夹"}</p> :
+            rows.map(item => <button key={item.folder} disabled={busy} className="split-source"
+              aria-pressed={order.has(item.folder)} onClick={() => toggle(item)}>
+              <b className="tag">{order.get(item.folder) ?? "＋"}</b>
+              <MergeCover item={item} load={loadCover} />
+              <span>{item.folder}</span><small>{item.total} 页</small>
+            </button>)}
+        </div>
+      </section>
+      <section>
+        <div className="head"><h2>合并顺序</h2><small>{selected.length} 项 · {total} 页</small>
+          <button className="plain push" disabled={busy || !selected.length} onClick={()=>{update([]); setName("");}}>清空</button>
+        </div>
+        <div className="merge-list">
+          {!selected.length && <p className="group dim">按顺序选择至少两个文件夹</p>}
+          {selected.map((item, i) => <div key={item.folder} className="merge-entry">
+            <b className="tag">{i + 1}</b>
+            <MergeCover item={item} load={loadCover} />
+            <div><p>{item.folder}</p><small>第 {ranges[i]} 页</small></div>
+            <button disabled={busy || !i} aria-label={"上移 " + item.folder} onClick={()=>move(i,-1)}>↑</button>
+            <button disabled={busy || i === selected.length - 1} aria-label={"下移 " + item.folder} onClick={()=>move(i,1)}>↓</button>
+            <button disabled={busy} aria-label={"移除 " + item.folder} onClick={()=>toggle(item)}>×</button>
+          </div>)}
+        </div>
+      </section>
+    </div>
+    <footer className="merge-foot">
+      <label htmlFor="merge-name">合集名称</label>
+      <input id="merge-name" autoComplete="off" spellCheck={false} disabled={busy} maxLength={255} value={name}
+        onChange={e=>{setName(e.target.value);setError("");setOutput("");}} />
+      <small>保存至「{label}」 · 保留原文件夹</small>
+      {output ? <button className="primary" onClick={()=>revealItemInDir(output).catch(()=>setError("请在同级目录查看合集"))}>查看合集</button> :
+        <button className="primary" disabled={busy || selected.length < 2 || !name.trim()} onClick={()=>confirm.current?.showModal()}>
+          {busy ? "合并中…" : "合并"}
+        </button>}
+      {(error || output) && <p role="status">{error || "已合并，共 " + total + " 页"}</p>}
+    </footer>
+    <dialog ref={confirm}><h2>确认合并</h2>
+      <p>{selected.length} 个文件夹 · {total} 页 · 保留原文件夹</p>
+      <p style={{overflowWrap:"anywhere"}}>{label} / {name}</p>
+      <footer><button className="push" onClick={()=>confirm.current?.close()}>返回</button>
+        <button className="primary" onClick={submit}>确认合并</button></footer>
+    </dialog>
+  </div>;
 }

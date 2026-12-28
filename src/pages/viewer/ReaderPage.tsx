@@ -1,3 +1,5 @@
+import { useBackground, useIdle, isBackground } from "../../lib/background";
+import { retainFrame } from "../../lib/activity";
 import { useSite } from "../../lib/Site";
 import { initialPage, progressQueue, previewTokens } from "../../lib/session";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -11,6 +13,8 @@ import {
   settingsGet,
   settingsSet,
 } from "../../lib/api";
+import { ReaderImages } from "../../lib/readerImages";
+import { inWindow } from "../../lib/blobCache";
 import { remoteImage } from "../../lib/ehimg";
 import "./viewer.css";
 
@@ -36,7 +40,7 @@ const STATUS_TEXT: Record<string, string> = {
 };
 
 // ----- Phase 2 memory bounds -----
-const MAX_PAGER_PAGES = 60; // single-page (ltr / rtl) image ceiling
+const MAX_PAGER_PAGES = 9; // live object URLs; keep distant pages compressed
 const VERT_BEHIND = 30; // vertical pages kept behind the current one (fixed)
 const VERT_AHEAD_DEFAULT = 20; // default ahead-prefetch window (vertical + pager)
 const VERT_AHEAD_MAX = 20; // user-customisable ceiling for ahead-prefetch
@@ -126,13 +130,13 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
     const message = error instanceof Error ? error.message : String(error);
     if (message.startsWith("访问受限：")) restricted.current = message;
   };
-  const pendingRef = useRef(new Set<number>());
-  const loadedRef = useRef<Set<number>>(new Set());
+  const [resources] = useState(() => new ReaderImages());
   const failedRef = useRef<Set<number>>(new Set());
   const isSeekingRef = useRef(false);
   const attemptRef = useRef<Record<number, number>>({});
   const idleTimerRef = useRef<number | null>(null);
   const pagerPrefetchRef = useRef(false);
+  const pausedAt = useRef<number | undefined>(undefined);
   const [failed, setFailed] = useState<Set<number>>(new Set());
   const [progress, setProgress] = useState<Record<number, number>>({});
   const [forwardPreload, setForwardPreload] = useState(VERT_AHEAD_DEFAULT);
@@ -193,101 +197,128 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
     page => getPreviewSet(site, item.gid, item.token, page),
   ), [site, item.gid, item.token]);
 
+  const background = useBackground();
+  const idle = useIdle();
+  const ahead = useRef(forwardPreload);
+  ahead.current = forwardPreload;
+
+  useLayoutEffect(() => () => resources.reset(), [resources]);
+
+  useLayoutEffect(() => {
+    if (!background) return;
+    pausedAt.current = indexRef.current;
+    resources.cancel();
+    pagerPrefetchRef.current = false;
+    setProgress({});
+  }, [background, resources]);
+
+  useEffect(() => {
+    if (!idle) return;
+    resources.compressed.retain(page => Math.abs(page - indexRef.current) <= 2);
+    // Vertical rows carry the scroll geometry. Do not replace them with spinners.
+    if (!verticalRef.current) setImages(prev => retainFrame(prev, indexRef.current, heldPage));
+  }, [idle, resources, heldPage]);
+
   const loadRange = useCallback(
-    async (center: number) => {
+    async (center: number, mode: "near" | "ahead" | "hover" = "near") => {
+      const session = resources.generation;
+      const wanted = (i: number) => !isBackground() && resources.generation === session &&
+        (mode === "hover" || inWindow(i, indexRef.current, ahead.current));
       const min = Math.max(0, center - 2);
       const max = Math.min(item.pages, center + 3);
       const jobs: number[] = [];
       // Only request pages not yet loaded and not already failed, so this stable
       // callback never re-fetches; failures can be retried explicitly below.
       for (let i = min; i < max; i++) {
-        if (!loadedRef.current.has(i) && !failedRef.current.has(i)) jobs.push(i);
+        if (!resources.loaded.has(i) && !failedRef.current.has(i)) jobs.push(i);
       }
       if (jobs.length === 0) return;
 
       jobs.sort((a, b) => Math.abs(a - center) - Math.abs(b - center));
       for (const i of jobs) {
-        if (pendingRef.current.has(i) || loadedRef.current.has(i) || failedRef.current.has(i)) continue;
-        pendingRef.current.add(i);
-        const local = await downloadedPage(item.gid, i).catch(() => null);
-        if (local) {
-          loadedRef.current.add(i);
-          pendingRef.current.delete(i);
-          failedRef.current.delete(i);
-          setImages(prev => ({ ...prev, [i]: local }));
-          continue;
-        }
-        let done = false;
-        // Automatic retry: attempt up to MAX_RETRY times per page; on the final
-        // attempt fall back to the original full-res link when it is available.
-        for (let attempt = 0; attempt < MAX_RETRY && !done && !restricted.current; attempt++) {
-          attemptRef.current[i] = (attemptRef.current[i] ?? 0) + 1;
-          let page: { imageUrl: string; originImageUrl?: string | null } | null = null;
-          try {
-            const token = attempt === 0 ? await tokenFor(i) : "";
-            if (restricted.current) break;
-            page = await getOnlinePage(site, item.gid, item.token, i, token);
-          } catch (error) {
-            noteRestriction(error);
-            page = null;
-          }
-          const url = page?.imageUrl;
-          if (!url || restricted.current) continue;
-          const target = attempt === MAX_RETRY - 1 && page?.originImageUrl ? page.originImageUrl : url;
-          try {
-            const src = await remoteImage(target, (p) =>
-              setProgress((prev) => (prev[i] === p ? prev : { ...prev, [i]: p })),
-            );
-            setProgress((prev) => {
-              if (!(i in prev)) return prev;
-              const next = { ...prev };
-              delete next[i];
-              return next;
-            });
-            if (src) {
-              loadedRef.current.add(i);
+        if (!wanted(i) || failedRef.current.has(i) || !resources.begin(i)) continue;
+        try {
+          const publish = (blob: Blob) => resources.publish(
+            i, blob, mode === "ahead" && Math.abs(indexRef.current - i) > 2,
+            () => wanted(i),
+            src => {
               failedRef.current.delete(i);
-              setImages((prev) => (prev[i] ? prev : { ...prev, [i]: src }));
-              done = true;
+              setImages(prev => ({ ...prev, [i]: src }));
+            },
+          );
+          const local = resources.compressed.get(i) ?? await downloadedPage(item.gid, i).catch(() => null);
+          if (local && await publish(local)) continue;
+          let done = false;
+          // Automatic retry: attempt up to MAX_RETRY times per page; on the final
+          // attempt fall back to the original full-res link when it is available.
+          for (let attempt = 0; attempt < MAX_RETRY && !done && !restricted.current && wanted(i); attempt++) {
+            attemptRef.current[i] = (attemptRef.current[i] ?? 0) + 1;
+            let page: { imageUrl: string; originImageUrl?: string | null } | null = null;
+            try {
+              const token = attempt === 0 ? await tokenFor(i) : "";
+              if (restricted.current || !wanted(i)) break;
+              page = await getOnlinePage(site, item.gid, item.token, i, token);
+            } catch (error) {
+              noteRestriction(error);
+              page = null;
             }
-          } catch (error) {
-            noteRestriction(error);
-            setProgress((prev) => {
-              if (!(i in prev)) return prev;
-              const next = { ...prev };
-              delete next[i];
-              return next;
-            });
+            const url = page?.imageUrl;
+            if (!url || restricted.current || !wanted(i)) continue;
+            const target = attempt === MAX_RETRY - 1 && page?.originImageUrl ? page.originImageUrl : url;
+            try {
+              const src = await remoteImage(target, (p) => {
+                if (wanted(i)) setProgress(prev => prev[i] === p ? prev : { ...prev, [i]: p });
+              });
+              if (session !== resources.generation) break;
+              setProgress((prev) => {
+                if (!(i in prev)) return prev;
+                const next = { ...prev };
+                delete next[i];
+                return next;
+              });
+              done = await publish(src);
+            } catch (error) {
+              noteRestriction(error);
+              if (session !== resources.generation) break;
+              setProgress((prev) => {
+                if (!(i in prev)) return prev;
+                const next = { ...prev };
+                delete next[i];
+                return next;
+              });
+            }
           }
-        }
-        pendingRef.current.delete(i);
-        if (!done) {
-          failedRef.current.add(i);
-          setFailed(new Set(failedRef.current));
+          if (!done && wanted(i)) {
+            failedRef.current.add(i);
+            setFailed(new Set(failedRef.current));
+          }
+        } finally {
+          resources.end(i, session);
         }
       }
       // eslint-disable-next-line react-hooks/exhaustive-deps
     },
-    [tokenFor, site, item.gid, item.token, item.pages],
+    [tokenFor, site, item.gid, item.token, item.pages, resources],
   );
 
   const retry = useCallback(() => {
+    resources.reset();
+    pagerPrefetchRef.current = false;
     restricted.current = "";
     failedRef.current.clear();
     setFailed(new Set());
     setProgress({});
     attemptRef.current = {};
-    loadedRef.current.clear();
     setImages({});
     loadRange(index);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loadRange, index]);
+  }, [loadRange, index, resources]);
 
   const ready = !!images[index];
   // Advance the nearby preload window even when the new page was already cached.
   useEffect(() => {
-    void loadRange(index);
-  }, [index, loadRange, ready]);
+    if (!background) void loadRange(index);
+  }, [index, loadRange, ready, direction, background]);
 
   // Keep the last decoded frame mounted across short reads. A sustained miss
   // still shows progress, and a failed page always shows its retry action.
@@ -414,7 +445,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
       scrollRaf.current = null;
       const el = listRef.current;
       if (!el) return;
-      const mid = el.scrollTop + el.clientHeight / 2;
+      const mid = el.getBoundingClientRect().top + el.clientHeight / 2;
       let best = -1;
       let bestDist = Number.POSITIVE_INFINITY;
       for (const c of Array.from(el.children)) {
@@ -587,7 +618,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
   const verticalPages = (() => {
     if (!vertical) return [];
     const loadedIdx = Object.keys(images).map(Number);
-    const maxLoaded = loadedIdx.length ? Math.max(...loadedIdx) : index;
+    const maxLoaded = Math.min(index + forwardPreload + 2, loadedIdx.length ? Math.max(...loadedIdx) : index);
     const lo = Math.max(0, index - VERT_BEHIND);
     const hi = Math.min(item.pages - 1, Math.max(index + forwardPreload, maxLoaded + 7));
     const out: { i: number; state: "loaded" | "failed" | "loading" }[] = [];
@@ -603,10 +634,10 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
   useEffect(() => {
     if (verticalRef.current) {
       const loadedIdx = Object.keys(images).map(Number);
-      // Act as a memory guard: only prune once the window has grown well past
-      // its target size, so normal/asymptotic reading never shifts the layout.
-      if (loadedIdx.length <= VERT_BEHIND + forwardPreload + 24) return;
-      const maxLoaded = loadedIdx.length ? Math.max(...loadedIdx) : index;
+      // Never extend the scroll window to a distant thumbnail or old jump target.
+      if (thumbOpen && loadedIdx.length <= VERT_BEHIND + forwardPreload + 9) return;
+      if (loadedIdx.every(i => i >= index - VERT_BEHIND && i <= index + forwardPreload + 9)) return;
+      const maxLoaded = Math.min(index + forwardPreload + 2, loadedIdx.length ? Math.max(...loadedIdx) : index);
       const lo = Math.max(0, index - VERT_BEHIND);
       const hi = Math.min(item.pages - 1, Math.max(index + forwardPreload, maxLoaded + 7));
       setImages((prev) => {
@@ -622,48 +653,49 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
     } else {
       setImages((prev) => {
         const keys = Object.keys(prev).map(Number);
-        if (keys.length <= MAX_PAGER_PAGES) return prev;
+        if (keys.length <= MAX_PAGER_PAGES && keys.every(k => Math.abs(k - index) < MAX_PAGER_PAGES || k === heldPage)) return prev;
         const sorted = [...keys].sort((a, b) => Math.abs(a - index) - Math.abs(b - index));
-        const keep = new Set(sorted.slice(0, MAX_PAGER_PAGES));
+        const keep = new Set(sorted.filter(k => Math.abs(k - index) < MAX_PAGER_PAGES).slice(0, MAX_PAGER_PAGES));
+        if (heldPage !== undefined) keep.add(heldPage);
+        if (keys.every(k => keep.has(k))) return prev;
         const next: Record<number, string> = {};
         for (const k of keys) if (keep.has(k)) next[k] = prev[k];
         return next;
       });
     }
-  }, [item.pages, index, images, forwardPreload]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [item.pages, index, images, forwardPreload, vertical, heldPage, thumbOpen]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Only release pages removed from a committed frame. Other reads may
-  // have finished already while their React updates are still queued.
-  const committedPages = useRef<number[]>([]);
-  useLayoutEffect(() => {
-    for (const page of committedPages.current) {
-      if (!(page in images)) loadedRef.current.delete(page);
-    }
-    committedPages.current = Object.keys(images).map(Number);
-  }, [images]);
+  useLayoutEffect(() => resources.commit(images), [resources, images]);
 
   // Vertical forward prefetch: when the reader nears the bottom of the loaded
   // window, fetch the next pages so scrolling stays continuous.
   useEffect(() => {
-    if (!verticalRef.current) return;
+    if (background || !verticalRef.current || forwardPreload === 0) return;
     const sentinel = sentinelRef.current;
     const el = listRef.current;
     if (!sentinel || !el) return;
     const io = new IntersectionObserver(
-      () => loadRange(Math.max(0, indexRef.current + forwardPreload - 2)),
+      ([entry]) => {
+        if (entry.isIntersecting) void loadRange(Math.max(0, indexRef.current + forwardPreload - 2), "ahead");
+      },
       { root: el, rootMargin: "600px 0px" },
     );
     io.observe(sentinel);
     return () => io.disconnect();
-  }, [loadRange, item.pages, vertical, forwardPreload]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [loadRange, item.pages, vertical, forwardPreload, background]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Pager (ltr/rtl) forward prefetch: keep a warm run of pages ahead of the
   // current one using the same shared `forwardPreload` budget as vertical, so
   // turning pages stays smooth. Self-limits to the loaded head.
   useEffect(() => {
-    if (verticalRef.current || pagerPrefetchRef.current) return;
+    if (background || verticalRef.current || pagerPrefetchRef.current || forwardPreload === 0) return;
+    // A restore already replenishes the nearby window. Avoid fetching an entire
+    // batch of remote page links again before the reader turns a page.
+    if (pausedAt.current === index && resources.loaded.has(index)) return;
+    pausedAt.current = undefined;
+    const session = resources.generation;
     let head = index;
-    for (const v of loadedRef.current) if (v > head) head = v;
+    for (const v of resources.loaded) if (v > head) head = v;
     // Let the index-following load do its job first; prefetch the next budget
     // only once the current page has caught up to the loaded head.
     if (head - index >= 1) return;
@@ -673,14 +705,14 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
     (async () => {
       try {
         for (let c = from; c <= to; c += 3) {
-          if (verticalRef.current || Math.abs(indexRef.current - index) > forwardPreload + 2) break;
-          await loadRange(c);
+          if (session !== resources.generation || verticalRef.current || Math.abs(indexRef.current - index) > forwardPreload + 2) break;
+          await loadRange(c, "ahead");
         }
       } finally {
-        pagerPrefetchRef.current = false;
+        if (resources.generation === session) pagerPrefetchRef.current = false;
       }
     })();
-  }, [index, item.pages, forwardPreload, loadRange]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [index, item.pages, forwardPreload, loadRange, background]); // eslint-disable-line react-hooks/exhaustive-deps
 
   function imgStyleFor(zoomMode: Zoom): React.CSSProperties {
     switch (zoomMode) {
@@ -832,7 +864,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
                   className={"reader-thumb" + (i === index ? " reader-thumb-cur" : "")}
                   title={`第 ${i + 1} 页`}
                   onMouseEnter={() => {
-                    if (!images[i] && !failed.has(i)) loadRange(i);
+                    if (!images[i] && !failed.has(i)) loadRange(i, "hover");
                   }}
                   onClick={() => goto(i)}
                 >

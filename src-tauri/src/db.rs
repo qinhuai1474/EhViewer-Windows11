@@ -37,6 +37,7 @@ pub struct DownloadRecord {
     pub title: String,
     pub label: String,
     pub artist: String,
+    pub artist_from_tag: bool,
     pub language: String,
     pub group: String,
     pub thumb: String,
@@ -50,11 +51,13 @@ pub struct DownloadRecord {
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadDto {
+    pub failures: Vec<PageFailure>,
     pub gid: u64,
     pub token: String,
     pub title: String,
     pub label: String,
     pub artist: String,
+    pub artist_from_tag: bool,
     pub language: String,
     pub group: String,
     pub thumb: String,
@@ -68,11 +71,13 @@ pub struct DownloadDto {
 impl From<&DownloadRecord> for DownloadDto {
     fn from(rec: &DownloadRecord) -> Self {
         Self {
+            failures: Vec::new(),
             gid: rec.gid,
             token: rec.token.clone(),
             title: rec.title.clone(),
             label: rec.label.clone(),
             artist: rec.artist.clone(),
+            artist_from_tag: rec.artist_from_tag,
             language: rec.language.clone(),
             group: rec.group.clone(),
             thumb: rec.thumb.clone(),
@@ -109,10 +114,12 @@ impl DownloadState {
     }
 }
 
-pub mod markers;
+mod queue;
 
 pub struct Db {
     conn: Mutex<Connection>,
+    index_enabled: std::sync::atomic::AtomicBool,
+    index_revision: std::sync::atomic::AtomicU64,
 }
 
 impl Db {
@@ -135,6 +142,12 @@ impl Db {
                 dir      TEXT NOT NULL DEFAULT '',
                 url      TEXT NOT NULL DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS download_failures (
+                gid INTEGER NOT NULL, page INTEGER NOT NULL, reason TEXT NOT NULL, retries INTEGER NOT NULL,
+                PRIMARY KEY(gid,page)
+            );
+            CREATE TRIGGER IF NOT EXISTS remove_download_failures AFTER DELETE ON downloads
+            BEGIN DELETE FROM download_failures WHERE gid=OLD.gid; END;
             CREATE TABLE IF NOT EXISTS reading_progress (
                 gid    INTEGER PRIMARY KEY,
                 page   INTEGER NOT NULL DEFAULT 1,
@@ -148,10 +161,14 @@ impl Db {
             );
             "#,
         )?;
-        markers::init(&conn)?;
+        // Retire the obsolete cleanup hook without deleting legacy user data.
+        conn.execute_batch("DROP TRIGGER IF EXISTS remove_pending_marker;")?;
         // Idempotent migration for databases created before the rename metadata
         // columns existed (older installs keep their `downloads` table shape).
         for (col, decl) in [
+            ("position","INTEGER NOT NULL DEFAULT 0"),
+            ("rounds","INTEGER NOT NULL DEFAULT 0"),
+            ("artist_from_tag", "INTEGER NOT NULL DEFAULT 0"),
             ("artist", "TEXT NOT NULL DEFAULT ''"),
             ("language", "TEXT NOT NULL DEFAULT ''"),
             ("circle", "TEXT NOT NULL DEFAULT ''"),
@@ -168,8 +185,11 @@ impl Db {
                 conn.execute_batch(&format!("ALTER TABLE downloads ADD COLUMN {col} {decl};"))?;
             }
         }
+        Self::init_queue(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            index_enabled: true.into(),
+            index_revision: 0.into(),
         })
     }
 
@@ -180,11 +200,11 @@ impl Db {
 
     fn write_download(conn: &Connection, rec: &DownloadRecord) -> rusqlite::Result<()> {
         conn.execute(
-            "INSERT INTO downloads(gid,token,title,label,artist,language,circle,state,total,complete,dir,url,thumb)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+            "INSERT INTO downloads(gid,token,title,label,artist,language,circle,state,total,complete,dir,url,thumb,artist_from_tag)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
              ON CONFLICT(gid) DO UPDATE SET
                token=excluded.token, title=excluded.title, label=excluded.label,
-               artist=excluded.artist, language=excluded.language, circle=excluded.circle,
+               artist=excluded.artist, artist_from_tag=excluded.artist_from_tag, language=excluded.language, circle=excluded.circle,
                state=excluded.state, total=excluded.total, complete=excluded.complete,
                dir=excluded.dir, url=excluded.url, thumb=excluded.thumb",
             rusqlite::params![
@@ -200,7 +220,8 @@ impl Db {
                 rec.complete,
                 rec.dir,
                 rec.url,
-                rec.thumb
+                rec.thumb,
+                rec.artist_from_tag
             ],
         )?;
         Ok(())
@@ -208,7 +229,7 @@ impl Db {
 
     pub fn resume_download(&self, gid: u64) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap();
-        let changed = conn.execute("UPDATE downloads SET state=?2 WHERE gid=?1",
+        let changed = conn.execute("UPDATE downloads SET state=?2,rounds=0,position=(SELECT max(position)+1 FROM downloads) WHERE gid=?1",
             rusqlite::params![gid, DownloadState::Wait.as_i32()])?;
         if changed == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
         Ok(())
@@ -240,7 +261,7 @@ impl Db {
     pub fn list_downloads(&self) -> rusqlite::Result<Vec<DownloadRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT gid,token,title,label,artist,language,circle,state,total,complete,dir,url,thumb FROM downloads ORDER BY gid",
+            "SELECT gid,token,title,label,artist,language,circle,state,total,complete,dir,url,thumb,artist_from_tag FROM downloads ORDER BY CASE state WHEN 2 THEN 0 WHEN 1 THEN 1 ELSE 2 END, CASE WHEN state=1 THEN position ELSE 0 END,gid",
         )?;
         let rows = stmt
             .query_map([], map_record)?
@@ -251,7 +272,7 @@ impl Db {
     pub fn get_download(&self, gid: u64) -> rusqlite::Result<Option<DownloadRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT gid,token,title,label,artist,language,circle,state,total,complete,dir,url,thumb FROM downloads WHERE gid=?1")?;
+            .prepare("SELECT gid,token,title,label,artist,language,circle,state,total,complete,dir,url,thumb,artist_from_tag FROM downloads WHERE gid=?1")?;
         let mut rows = stmt.query_map([gid], map_record)?;
         rows.next().transpose()
     }
@@ -351,6 +372,7 @@ fn map_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         title: r.get(2)?,
         label: r.get(3)?,
         artist: r.get(4)?,
+        artist_from_tag: r.get(13)?,
         language: r.get(5)?,
         group: r.get(6)?,
         thumb: r.get(12)?,
@@ -363,3 +385,104 @@ fn map_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
 }
 
 
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PageFailure {
+    page: u32,
+    reason: String,
+    retries: u32,
+}
+
+impl Db {
+    pub fn report_page(&self, gid: u64, page: u32, failure: Option<(&'static str, u32)>) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        if let Some((reason, retries)) = failure {
+            conn.execute("INSERT OR REPLACE INTO download_failures
+                SELECT gid,?2,?3,?4 FROM downloads WHERE gid=?1",
+                rusqlite::params![gid,page,reason,retries])?;
+        } else {
+            conn.execute("DELETE FROM download_failures WHERE gid=?1 AND (page=?2 OR ?2=0)",
+                rusqlite::params![gid,page])?;
+        }
+        Ok(())
+    }
+
+    pub fn download_dtos(&self) -> rusqlite::Result<Vec<DownloadDto>> {
+        let items = self.list_downloads()?;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT gid,page,reason,retries FROM download_failures ORDER BY gid,page")?;
+        let mut failures = std::collections::HashMap::<u64,Vec<PageFailure>>::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            failures.entry(row.get(0)?).or_default().push(PageFailure {
+                page: row.get(1)?, reason: row.get(2)?, retries: row.get(3)?,
+            });
+        }
+        Ok(items.iter().map(|item| {
+            let mut dto = DownloadDto::from(item);
+            dto.failures = failures.remove(&item.gid).unwrap_or_default();
+            dto
+        }).collect())
+    }
+}
+
+#[test]
+fn retry_preserves_progress_and_clears_only_repaired_pages() {
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    db.conn.lock().unwrap().execute("INSERT INTO downloads(gid,token,total,complete) VALUES(7,'test',100,98)",[]).unwrap();
+    db.report_page(7, 9, Some(("连接超时", 3))).unwrap();
+    db.report_page(7, 3, Some(("图片格式无效", 2))).unwrap();
+    db.resume_download(7).unwrap();
+    let item = db.download_dtos().unwrap().remove(0);
+    assert_eq!((item.state.as_str(),item.complete,item.failures[0].page), ("wait",98,3));
+    db.report_page(7,3,None).unwrap();
+    assert_eq!(db.download_dtos().unwrap()[0].failures.len(),1);
+    db.delete_download(7).unwrap();
+    db.report_page(7,9,Some(("连接超时", 3))).unwrap();
+    assert_eq!(db.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM download_failures",[],|row| row.get::<_,i64>(0)).unwrap(),0);
+}
+
+impl Db {
+    fn update_task(&self, sql: &str, values: impl rusqlite::Params) -> rusqlite::Result<()> {
+        if self.conn.lock().unwrap().execute(sql, values)? != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn begin_task(&self, gid:u64, dir:&str, total:u32) -> rusqlite::Result<()> {
+        self.update_task("UPDATE downloads SET dir=?2,total=?3,state=?4 WHERE gid=?1",
+            rusqlite::params![gid,dir,total,DownloadState::Download.as_i32()])
+    }
+
+    pub(crate) fn transition(&self, gid:u64, complete:u32, state:DownloadState) -> rusqlite::Result<()> {
+        self.update_task("UPDATE downloads SET complete=?2,position=CASE WHEN state=2 AND ?3=1 THEN -1 ELSE position END,state=?3 WHERE gid=?1",
+            rusqlite::params![gid,complete,state.as_i32()])
+    }
+
+    pub(crate) fn move_task(&self, gid:u64, dir:&str, label:Option<&str>) -> rusqlite::Result<()> {
+        let mut c=self.conn.lock().unwrap();
+        let tx=c.transaction()?;
+        if tx.execute("UPDATE downloads SET dir=?2,label=COALESCE(?3,label) WHERE gid=?1",
+            rusqlite::params![gid,dir,label])?!=1{return Err(rusqlite::Error::QueryReturnedNoRows)}
+        if self.index_active() {
+            tx.execute("UPDATE downloaded_history SET folder=?2 WHERE gid=?1",rusqlite::params![gid,queue::relative(Path::new(dir))])?;
+        }
+        tx.commit()
+    }
+}
+
+#[test]
+fn failed_finish_rolls_back_progress_state_and_errors() {
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    db.conn.lock().unwrap().execute_batch(
+        "INSERT INTO downloads(gid,token,total,complete,state) VALUES(7,'test',100,98,1);
+         CREATE TRIGGER reject_cleanup BEFORE DELETE ON download_failures
+         BEGIN SELECT RAISE(ABORT,'test'); END;"
+    ).unwrap();
+    db.report_page(7, 9, Some(("test", 3))).unwrap();
+    assert!(db.finish_download(7).is_err());
+    let rec = db.get_download(7).unwrap().unwrap();
+    assert_eq!((rec.complete,rec.state),(98,1));
+    assert_eq!(db.download_dtos().unwrap()[0].failures.len(),1);
+}

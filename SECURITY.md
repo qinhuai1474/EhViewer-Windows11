@@ -1,5 +1,9 @@
 # Security Policy
 
+## Release verification
+
+The Windows executable and NSIS installer are unsigned. Compare the SHA-256 hash of the downloaded file with its entry in the same release’s `SHA256SUMS.txt`. If they differ, do not run the file. A matching hash does not authenticate the publisher. See the [PowerShell example](README.md#下载与校验).
+
 ## Sensitive data
 
 Never commit or publish:

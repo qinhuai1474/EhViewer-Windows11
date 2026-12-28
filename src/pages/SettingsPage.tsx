@@ -1,3 +1,4 @@
+import { byName } from "../lib/nameOrder";
 import { SplitPicker } from "./SplitGallery";
 import { useEffect, useState } from "react";
 import {
@@ -16,6 +17,18 @@ import {
 } from "../lib/api";
 import type { AppSettings, CookiePair } from "../lib/types";
 import "./settings.css";
+import renameGroups from "../lib/renameTerms.json";
+
+import renameRules from "../lib/renameRules.json";
+
+const ruleMap = new Map(Object.entries(renameRules));
+const termKey = (t: string) => t.startsWith("regex:") ? t : t.trim().toLowerCase();
+const renameCategory = new Map(renameGroups.flatMap((g, index) =>
+  [...g.terms, ...(g.optional ?? [])].map(term => [term, index] as const)));
+const ruleHints = [
+  "含汉化组与翻译署名", "含平台与商品编号", "含展会编号", "含制作署名",
+  "含页数、分辨率、容量与 DPI", "默认保留版本信息，点击 ＋ 启用过滤", "保留独立日期和时间范围", "用引号输入多词短语",
+];
 
 const SITES = [
   { value: 0, label: "E-Hentai（公共）" },
@@ -66,9 +79,14 @@ export function SettingsPage() {
   const [diag, setDiag] = useState<NetDiag | null>(null);
   const [diagBusy, setDiagBusy] = useState(false);
   const [renameTerms, setRenameTerms] = useState<string[]>([]);
+  const [pattern, setPattern] = useState("");
+  const [ruleError, setRuleError] = useState("");
+  const [authorInput, setAuthorInput] = useState("");
+  const [authorError, setAuthorError] = useState("");
+  const [savingTerms, setSavingTerms] = useState(false);
   const [termInput, setTermInput] = useState("");
   const [renamePreview, setRenamePreview] = useState<RenameReport | null>(null);
-  const [splitting, setSplitting] = useState(false);
+  const [organize, setOrganize] = useState<"split" | "merge">();
   const [renameBusy, setRenameBusy] = useState(false);
 
   useEffect(() => {
@@ -80,7 +98,7 @@ export function SettingsPage() {
   useEffect(() => {
     if (!settings) return;
     setRenameTerms(
-      settings.rename_filter_terms?.length ? settings.rename_filter_terms : DEFAULT_RENAME_TERMS,
+      settings.rename_filter_terms?.length ? settings.rename_filter_terms.filter(t => t !== "regex-off:") : DEFAULT_RENAME_TERMS,
     );
   }, [settings]);
 
@@ -169,38 +187,81 @@ export function SettingsPage() {
     }
   };
 
-  const applyRenameTerms = (terms: string[]) => {
-    setRenameTerms(terms);
-    setSettings((prev) => (prev ? { ...prev, rename_filter_terms: terms } : prev));
-    settingsSet("rename_filter_terms", terms)
-      .then((s) => {
-        setSettings(s);
-        setFlash("已保存");
-      })
-      .catch((e) => setErr(String(e)));
+  const saveAuthors = async (names: string[], added = false) => {
+    if (savingTerms) return;
+    setSavingTerms(true);
+    setAuthorError("");
+    try {
+      setSettings(await settingsSet("favorite_authors", names));
+      setRenamePreview(null);
+      if (added) setAuthorInput("");
+      setFlash("已保存");
+    } catch (e) {
+      setAuthorError(String(e));
+    } finally {
+      setSavingTerms(false);
+    }
   };
 
-  const addTerm = () => {
-    const parts = termInput
-      .split(/[\s,，;；]+/)
-      .map((t) => t.trim())
+  const applyRenameTerms = async (terms: string[]) => {
+    if (savingTerms) return false;
+    setSavingTerms(true);
+    setRuleError("");
+    try {
+      setSettings(await settingsSet("rename_filter_terms", terms));
+      setRenamePreview(null);
+      setFlash("已保存");
+      return true;
+    } catch (e) {
+      setRuleError(String(e));
+      return false;
+    } finally {
+      setSavingTerms(false);
+    }
+  };
+
+  const mergeTerms = async (added: string[]) => {
+    const seen = new Set(renameTerms.map(termKey));
+    const next = [...renameTerms];
+    for (const term of added) {
+      const key = termKey(term);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      next.push(term);
+    }
+    if (next.length === renameTerms.length) {
+      setRuleError("标签或正则已存在");
+      return false;
+    }
+    return applyRenameTerms(next);
+  };
+
+  const addPattern = async () => {
+    if (pattern.trim() && await mergeTerms(["regex:" + pattern.trim()])) setPattern("");
+  };
+
+  const addTerm = async () => {
+    const parts = (termInput.match(/"[^"]+"|“[^”]+”|[^\s,，;；]+/g) ?? [])
+      .map(t => t.replace(/^["“]|["”]$/g, "").trim().toLowerCase())
       .filter(Boolean);
-    if (!parts.length) return;
-    applyRenameTerms(Array.from(new Set([...renameTerms, ...parts])));
-    setTermInput("");
+    if (parts.some(t => t.startsWith("regex:") || t === "regex-off:")) {
+      setRuleError("请使用下方的自定义正则输入框");
+      return;
+    }
+    if (parts.length && await mergeTerms(parts)) setTermInput("");
   };
 
-  const removeTerm = (t: string) => applyRenameTerms(renameTerms.filter((x) => x !== t));
+  const removeTerm = (t: string) => {
+    const next = renameTerms.filter(x => x !== t);
+    // An empty settings array restores defaults.
+    return applyRenameTerms(next.length ? next : ["regex-off:"]);
+  };
 
-  const resetTerms = () => {
-    setTermInput("");
-    setRenameTerms(DEFAULT_RENAME_TERMS);
-    settingsSet("rename_filter_terms", [])
-      .then((s) => {
-        setSettings(s);
-        setFlash("已重置为默认过滤清单");
-      })
-      .catch((e) => setErr(String(e)));
+  const resetTerms = async () => {
+    if (await applyRenameTerms([])) {
+      setTermInput("");
+      setPattern("");
+    }
   };
 
   const scanPreview = async () => {
@@ -222,7 +283,7 @@ export function SettingsPage() {
     try {
       const r = await renameGalleryDirs(false);
       setRenamePreview(null);
-      setFlash(`已重命名 ${r.renamed} 项并移出队列（跳过 ${r.skipped}，失败 ${r.failed}）`);
+      setFlash(`已重命名 ${r.renamed} 项（跳过 ${r.skipped}，失败 ${r.failed}）`);
     } catch (e) {
       setErr(String(e));
     } finally {
@@ -260,7 +321,7 @@ export function SettingsPage() {
     } finally { setImportBusy(false); }
   };
 
-  if (splitting) return <SplitPicker back={() => setSplitting(false)} />;
+  if (organize) return <SplitPicker merge={organize === "merge"} back={() => setOrganize(undefined)} />;
   if (!settings) {
     return (
       <section className="page">
@@ -271,6 +332,11 @@ export function SettingsPage() {
   }
 
   const s = settings;
+  const authors = s.favorite_authors ?? [];
+  const pendingAuthors = authorInput.split(/[,，\r\n]+/).map(name => name.trim()).filter(Boolean);
+  const addAuthors = () => {
+    if (pendingAuthors.length) void saveAuthors([...authors, ...pendingAuthors], true);
+  };
 
   return (
     <section className="page settings">
@@ -280,26 +346,123 @@ export function SettingsPage() {
       </div>
       {err && <p className="st-err">{err}</p>}
 
-      <Section title="EH">
+      <Section title="画廊重命名、拆分与合并">
+        <p className="st-hint">
+          {s.rename_scan_all ? "递归处理含图片或画廊标记的子目录，包括已改名的画廊。" : "仅处理带画廊标记的 gid-标题 文件夹。"}
+          成功改名后移出对应下载记录，保留图片。
+        </p>
+        <div className="st-grid" style={{ marginTop: 10 }}>
+          <TextSetting
+            label="扫描目录（固定路径）"
+            value={s.rename_scan_dir ?? ""}
+            placeholder="留空使用下载根目录"
+            onChange={(v) => apply("rename_scan_dir", v)}
+          />
+        </div>
+        <CollapseSection title="收藏作者标签">
+          <fieldset className="rn-library" disabled={savingTerms || renameBusy}>
+            {authors.length > 0 && <div className="rn-terms">
+              {byName(authors).map(name => <span className="rn-chip" key={name}>
+                <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{name}</span>
+                <button aria-label={`移除收藏作者 ${name}`} onClick={() => saveAuthors(authors.filter(a => a !== name))}>×</button>
+              </span>)}
+            </div>}
+            <div className="rn-add">
+              <textarea aria-label="收藏作者标签" className="rn-input" autoComplete="off" spellCheck={false}
+                rows={3} style={{ resize: "vertical" }} placeholder="用逗号或换行分隔，自动去重，保留名字中的空格"
+                value={authorInput} onChange={e => { setAuthorInput(e.target.value); setAuthorError(""); }}
+                onKeyDown={e => {
+                  if (e.key === "Enter" && e.ctrlKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    addAuthors();
+                  }
+                }} />
+              <button disabled={!pendingAuthors.length} onClick={addAuthors} title="Ctrl + Enter">添加作者</button>
+            </div>
+            {authorError && <p role="alert">{authorError}</p>}
+          </fieldset>
+        </CollapseSection>
+        <CollapseSection title="标签库（过滤无用标签）">
+          <fieldset className="rn-library" disabled={savingTerms}>
+          <div className="rn-groups">
+            {renameGroups.map(({ title, optional }, index) => {
+              const terms = renameTerms.filter(t =>
+                (renameCategory.get(t.toLowerCase()) ?? renameGroups.length - 1) === index);
+              return (
+                <details className="rn-group" key={title}>
+                  <summary>{title} <span>{terms.length}</span></summary>
+                  {ruleHints[index] && <p className="st-hint">{ruleHints[index]}</p>}
+                  <div className="rn-terms">
+                    {terms.filter(t => !t.startsWith("regex:") && !ruleMap.has(t.toLowerCase())).map(t => (
+                      <span key={t} className="rn-chip">
+                        {t}
+                        <button onClick={() => removeTerm(t)} aria-label={`移除 ${t}`}>×</button>
+                      </span>
+                    ))}
+                  </div>
+                  {optional && <div className="rn-terms">
+                    {optional.filter(t => !terms.includes(t)).map(t => (
+                      <button key={t} className="rn-chip" aria-label={`启用过滤 ${t}`}
+                        onClick={() => mergeTerms([t])}>＋ {t}</button>
+                    ))}
+                  </div>}
+                  {terms.map(t => {
+                    const custom = t.startsWith("regex:");
+                    const rules = custom ? [t.slice(6)] : ruleMap.get(t.toLowerCase());
+                    if (!rules) return null;
+                    return (
+                      <div key={t} className="rn-rule">
+                        <strong>{custom ? "自定义正则" : t}</strong>
+                        <div>{rules.map(r => <code key={r}>{r}</code>)}</div>
+                        <button onClick={() => removeTerm(t)} aria-label={custom ? "移除 " + t.slice(6) : "移除 " + t}>×</button>
+                      </div>
+                    );
+                  })}
+                </details>
+              );
+            })}
+          </div>
+          <div className="rn-add">
+            <input
+              className="rn-input"
+              placeholder="空格或逗号分隔，短语用引号，如 “full color”"
+              value={termInput}
+              onChange={(e) => setTermInput(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && addTerm()}
+            />
+            <button onClick={addTerm} disabled={!termInput.trim()}>添加</button>
+            <button title="保留自定义标签，并补回缺少的默认标签" onClick={() => mergeTerms(DEFAULT_RENAME_TERMS)}>补全默认</button>
+            <button onClick={resetTerms}>重置为默认</button>
+          </div>
+          <div className="rn-add">
+            <input className="rn-input" aria-label="自定义正则" spellCheck={false}
+              placeholder="自定义正则（Rust，匹配完整括号内容）如 (?i)sample\s+\d+"
+              value={pattern} onChange={e => setPattern(e.target.value)}
+              onKeyDown={e => e.key === "Enter" && !e.nativeEvent.isComposing && addPattern()} />
+            <button disabled={!pattern.trim()} onClick={addPattern}>添加正则</button>
+          </div>
+          {ruleError && <p role="alert">{ruleError}</p>}
+          </fieldset>
+        </CollapseSection>
+        <div className="st-actions">
+          <button className="primary" onClick={scanPreview} disabled={renameBusy || savingTerms}>
+            {renameBusy ? "处理中…" : "扫描并预览"}
+          </button>
+          <button disabled={renameBusy} onClick={() => setOrganize("split")}>拆分</button>
+          <button disabled={renameBusy} onClick={() => setOrganize("merge")}>合并</button>
+          <label className="st-field st-switch" style={{ marginLeft: "auto" }}>
+            <span>整体扫描重命名</span>
+            <input type="checkbox" checked={!!s.rename_scan_all} disabled={renameBusy}
+              onChange={e => apply("rename_scan_all", e.target.checked)} />
+          </label>
+        </div>
+        <p className="st-hint">先扫描预览再执行；取消不会有任何改动。</p>
+      </Section>
+
+      <Section title="站点与登录">
         <div className="st-grid">
           <SelectSetting label="站点" value={s.site} options={SITES} onChange={(v) => apply("site", Number(v))} />
-          <SwitchSetting label="启用标签翻译" checked={s.tag_translation_enabled} onChange={(v) => apply("tag_translation_enabled", v)} />
-          <SelectSetting label="缩略图分辨率" value={s.thumb_resolution} options={THUMBS} onChange={(v) => apply("thumb_resolution", Number(v))} />
         </div>
-        <div className="st-cookie">
-          <div className="st-title-sub">Tag 翻译库（EhTagDatabase 二进制，可选）</div>
-          <div className="st-actions">
-            <input
-              className="st-tagpath"
-              placeholder="例：C:/…/data.bin"
-              value={tagPath}
-              onChange={(e) => setTagPath(e.target.value)}
-            />
-            <button onClick={importTags}>导入</button>
-            {tagMsg && <span className="st-hint">{tagMsg}</span>}
-          </div>
-        </div>
-
         <div className="st-cookie">
           <div className="st-title-sub">身份 Cookie（EX 站点访问受限画廊）</div>
           <div className="st-grid">
@@ -315,6 +478,59 @@ export function SettingsPage() {
         </div>
       </Section>
 
+      <Section title="网络与代理">
+        <div className="st-grid">
+          <SelectSetting label="代理类型" value={s.proxy_type} options={PROXY_TYPES} onChange={(v) => apply("proxy_type", Number(v))} />
+          <TextSetting label="代理地址（host:port，HTTP/SOCKS5 时使用）" placeholder={s.proxy_type === 3 ? "127.0.0.1:1080" : "127.0.0.1:7890"} value={s.proxy_url ?? ""} onChange={(v) => apply("proxy_url", v)} />
+          <NumberSetting label="请求超时（秒）" value={s.timeout_secs} onChange={(v) => apply("timeout_secs", Math.max(1, v))} />
+          <SwitchSetting label="使用内置站点 IP 表" checked={s.use_builtin_hosts} onChange={(v) => apply("use_builtin_hosts", v)} />
+          <TextSetting label="DoH 解析器" value={s.doh_url} onChange={(v) => apply("doh_url", v)} />
+          <TextSetting label="自定义 Host（自建镜像，留空禁用）" value={s.custom_host ?? ""} onChange={(v) => apply("custom_host", v)} />
+          <TextAreaSetting label="自定义 Hosts（每行：域名 IP[,IP…]，优先级最高）" value={s.hosts_override} onChange={(v) => apply("hosts_override", v)} />
+        </div>
+        <p className="st-hint">内置站点 IP 表 + DoH 可缓解 DNS 污染导致的连接失败；若直连提示 SNI-DPI 阻断，请选择 HTTP/SOCKS5 代理或开启系统代理。自定义 Hosts 会最优先采用。</p>
+        <div className="st-actions">
+          <button onClick={runNetworkDiag} disabled={diagBusy}>{diagBusy ? "诊断中…" : "网络诊断"}</button>
+        </div>
+        {diag && (
+          <div className="st-diag">
+            <p className="st-hint">表站首页（{diag.proxy ? "代理" : "固定 IPv4"}） · {diag.ok ? "列表正常" : "未通过检查，见下方"} · 未检查详情页和登录状态</p>
+            <div className="st-diag-list">
+              {diag.steps.map((st, i) => (
+                <div key={i} className="st-diag-row">
+                  <span className="st-diag-label">{st.label}</span>
+                  <span className={"st-diag-status " + (st.status === "失败" || st.status.includes("污染") || st.status.includes("超时") || st.status.includes("无候选") || st.status.includes("被拒") || st.status === "端口拒绝" ? "bad" : "")}>
+                    {st.status}
+                  </span>
+                  <span className="st-diag-detail">{st.detail}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </Section>
+
+      <Section title="浏览与标签">
+        <div className="st-grid">
+          <SelectSetting label="缩略图分辨率" value={s.thumb_resolution} options={THUMBS} onChange={(v) => apply("thumb_resolution", Number(v))} />
+          <NumberSetting label="图片缓存（MB）" value={s.image_cache_size_mb} onChange={(v) => apply("image_cache_size_mb", Math.max(1, v))} />
+          <SwitchSetting label="启用标签翻译" checked={s.tag_translation_enabled} onChange={(v) => apply("tag_translation_enabled", v)} />
+        </div>
+        <div className="st-cookie">
+          <div className="st-title-sub">Tag 翻译库（EhTagDatabase 二进制，可选）</div>
+          <div className="st-actions">
+            <input
+              className="st-tagpath"
+              placeholder="例：C:/…/data.bin"
+              value={tagPath}
+              onChange={(e) => setTagPath(e.target.value)}
+            />
+            <button onClick={importTags}>导入</button>
+            {tagMsg && <span className="st-hint">{tagMsg}</span>}
+          </div>
+        </div>
+      </Section>
+
       <Section title="阅读">
         <div className="st-grid">
           <SelectSetting label="翻页方向" value={s.reading_direction} options={DIRECTIONS} onChange={(v) => apply("reading_direction", v)} />
@@ -324,68 +540,33 @@ export function SettingsPage() {
         </div>
       </Section>
 
-      <Section title="下载">
+      <Section title="下载与重试">
         <div className="st-grid">
           <TextSetting label="下载目录" value={s.download_dir ?? ""} placeholder="留空使用 图片/EhViewer" onChange={(v) => apply("download_dir", v)} />
-          <SwitchSetting label="图片地址预解析（下次启动下载生效）" checked={s.download_lookahead} onChange={(v) => apply("download_lookahead", v)} />
-          <SwitchSetting label="自动标记最新下载画廊" checked={s.auto_mark_downloads} onChange={(v) => apply("auto_mark_downloads", v)} />
-          <NumberSetting label="并发线程数（1–10）" value={s.download_threads} onChange={(v) => apply("download_threads", Math.max(1, Math.min(10, v)))} />
-          <NumberSetting label="下载页每页条数（默认 9）" value={s.download_list_page_size} onChange={(v) => apply("download_list_page_size", Math.max(1, Math.round(v)))} />
           <SwitchSetting label="始终下载原图" checked={s.download_always_original} onChange={(v) => apply("download_always_original", v)} />
-          <SwitchSetting label="下载页显示缩略图" checked={s.download_show_thumb} onChange={(v) => apply("download_show_thumb", v)} />
-          <SwitchSetting label="已完成归档" checked={s.download_archive_completed} onChange={(v) => apply("download_archive_completed", v)} />
+          <NumberSetting label="并发线程数（1–10）" value={s.download_threads} onChange={(v) => apply("download_threads", Math.max(1, Math.min(10, v)))} />
           <NumberSetting label="下载间隔（秒）" value={s.download_interval_secs} onChange={(v) => apply("download_interval_secs", Math.max(0, v))} />
+          <NumberSetting label="单页下载重试次数（默认 5）" value={s.max_retries} onChange={(v) => apply("max_retries", Math.min(4294967295, Math.max(0, Math.trunc(v))))} />
+          <NumberSetting label="队列循环重试次数（默认 5）" value={s.queue_retries} onChange={(v) => apply("queue_retries", Math.min(4294967295, Math.max(0, Math.trunc(v))))} />
+          <SwitchSetting label="图片地址预解析（下次启动下载生效）" checked={s.download_lookahead} onChange={(v) => apply("download_lookahead", v)} />
           <SwitchSetting label="关闭主界面时最小化到托盘（后台下载）" checked={s.close_to_tray} onChange={(v) => apply("close_to_tray", v)} />
+        </div>
+        <p className="st-hint">单页重试用尽后，画廊排到队尾再补缺页。队列重试用尽后停止该画廊。设为 0 可关闭对应重试，站点受限时仍暂停整个队列。</p>
+      </Section>
+
+      <Section title="下载列表与归档">
+        <div className="st-grid">
+          <NumberSetting label="下载页每页条数（默认 9）" value={s.download_list_page_size} onChange={(v) => apply("download_list_page_size", Math.max(1, Math.round(v)))} />
+          <SwitchSetting label="下载页显示缩略图" checked={s.download_show_thumb} onChange={(v) => apply("download_show_thumb", v)} />
+          <SwitchSetting label="建立已下载画廊索引" checked={s.download_index_enabled} onChange={(v) => apply("download_index_enabled", v)} />
+          <SwitchSetting label="已完成归档" checked={s.download_archive_completed} onChange={(v) => apply("download_archive_completed", v)} />
         </div>
         <p className="st-hint">
           “已完成归档”会把“默认”标签中的已完成项目移动到“已完成”标签；关闭后不会移回。
         </p>
       </Section>
 
-      <Section title="画廊重命名">
-        <p className="st-hint">
-          仅处理下方固定扫描目录内的画廊文件夹（含其子目录），把
-          <code> gid-标题 </code> 重命名为 <code>[作者] 作品</code>；队列内项目会移出队列，队列外项目仅重命名目录，磁盘文件均保留。该目录之外一律不改动。
-        </p>
-        <div className="st-grid" style={{ marginTop: 10 }}>
-          <TextSetting
-            label="扫描目录（固定路径）"
-            value={s.rename_scan_dir ?? ""}
-            placeholder="留空使用下载根目录"
-            onChange={(v) => apply("rename_scan_dir", v)}
-          />
-        </div>
-        <CollapseSection title="标签库（过滤无用标签）">
-          <div className="rn-terms">
-            {renameTerms.map((t) => (
-              <span key={t} className="rn-chip">
-                {t}
-                <button onClick={() => removeTerm(t)} aria-label={`移除 ${t}`}>×</button>
-              </span>
-            ))}
-          </div>
-          <div className="rn-add">
-            <input
-              className="rn-input"
-              placeholder="输入标签关键词，回车添加，支持空格 / 逗号分隔…"
-              value={termInput}
-              onChange={(e) => setTermInput(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && addTerm()}
-            />
-            <button onClick={addTerm} disabled={!termInput.trim()}>添加</button>
-            <button onClick={resetTerms}>重置为默认</button>
-          </div>
-        </CollapseSection>
-        <div className="st-actions">
-          <button className="primary" onClick={scanPreview} disabled={renameBusy}>
-            {renameBusy ? "处理中…" : "扫描并预览"}
-          </button>
-          <button disabled={renameBusy} onClick={() => setSplitting(true)}>拆分</button>
-        </div>
-        <p className="st-hint">先扫描预览再执行；取消不会有任何改动。</p>
-      </Section>
-
-      <Section title="隐私">
+      <Section title="备份与隐私">
         <label className="st-field st-switch">
           <span>导出时包含 Cookie、H@H 凭据、本机路径和浏览历史</span>
           <input
@@ -418,39 +599,6 @@ export function SettingsPage() {
         {importResult && <p className="st-hint">{importResult}</p>}
       </Section>
 
-      <Section title="高级">
-        <div className="st-grid">
-          <SelectSetting label="代理类型" value={s.proxy_type} options={PROXY_TYPES} onChange={(v) => apply("proxy_type", Number(v))} />
-          <TextSetting label="代理地址（host:port，HTTP/SOCKS5 时使用）" placeholder={s.proxy_type === 3 ? "127.0.0.1:1080" : "127.0.0.1:7890"} value={s.proxy_url ?? ""} onChange={(v) => apply("proxy_url", v)} />
-          <NumberSetting label="请求超时（秒）" value={s.timeout_secs} onChange={(v) => apply("timeout_secs", Math.max(1, v))} />
-          <NumberSetting label="下载重试次数" value={s.max_retries} onChange={(v) => apply("max_retries", Math.max(0, v))} />
-          <NumberSetting label="图片缓存（MB）" value={s.image_cache_size_mb} onChange={(v) => apply("image_cache_size_mb", Math.max(1, v))} />
-          <TextSetting label="自定义 Host（自建镜像，留空禁用）" value={s.custom_host ?? ""} onChange={(v) => apply("custom_host", v)} />
-          <TextAreaSetting label="自定义 Hosts（每行：域名 IP[,IP…]，优先级最高）" value={s.hosts_override} onChange={(v) => apply("hosts_override", v)} />
-          <TextSetting label="DoH 解析器" value={s.doh_url} onChange={(v) => apply("doh_url", v)} />
-          <SwitchSetting label="使用内置站点 IP 表" checked={s.use_builtin_hosts} onChange={(v) => apply("use_builtin_hosts", v)} />
-        </div>
-        <p className="st-hint">内置站点 IP 表 + DoH 可缓解 DNS 污染导致的连接失败；若直连提示 SNI-DPI 阻断，请选择 HTTP/SOCKS5 代理或开启系统代理。自定义 Hosts 会最优先采用。</p>
-        <div className="st-actions">
-          <button onClick={runNetworkDiag} disabled={diagBusy}>{diagBusy ? "诊断中…" : "网络诊断"}</button>
-        </div>
-        {diag && (
-          <div className="st-diag">
-            <p className="st-hint">表站首页（{diag.proxy ? "代理" : "固定 IPv4"}） · {diag.ok ? "列表正常" : "未通过检查，见下方"} · 未检查详情页和登录状态</p>
-            <div className="st-diag-list">
-              {diag.steps.map((st, i) => (
-                <div key={i} className="st-diag-row">
-                  <span className="st-diag-label">{st.label}</span>
-                  <span className={"st-diag-status " + (st.status === "失败" || st.status.includes("污染") || st.status.includes("超时") || st.status.includes("无候选") || st.status.includes("被拒") || st.status === "端口拒绝" ? "bad" : "")}>
-                    {st.status}
-                  </span>
-                  <span className="st-diag-detail">{st.detail}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-      </Section>
 
       {renamePreview && (
         <RenamePreviewModal
@@ -532,14 +680,14 @@ function RenamePreviewModal({
                   <td className={`rn-old${e.status === "skipped" ? " skip" : ""}`}>{e.oldName}</td>
                   <td className="rn-new">{e.newName || "—"}</td>
                   <td className={`rn-status ${e.status}`}>
-                    {e.status === "renamed" ? "改名" : e.status}
+                    {e.status === "renamed" ? "改名" : e.status === "skipped" ? "跳过" : "失败"}
                     {e.reason ? <span className="rn-reason">{e.reason}</span> : null}
                   </td>
                 </tr>
               ))}
               {report.entries.length === 0 && (
                 <tr>
-                  <td colSpan={3} className="rn-empty">未在下载目录下发现可重命名的画廊文件夹。</td>
+                  <td colSpan={3} className="rn-empty">扫描目录内未发现可重命名的画廊。</td>
                 </tr>
               )}
             </tbody>

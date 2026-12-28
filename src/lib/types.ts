@@ -8,6 +8,8 @@ export interface GalleryDetail {
   thumb?: string;
   category: string;
   uploader: string;
+  artist?: string;
+  circle?: string;
   posted: string;
   language: string;
   size: string;
@@ -32,11 +34,6 @@ export interface GalleryDetail {
   previewPages: number;
 }
 
-export interface GalleryToken {
-  gid: number;
-  token: string;
-}
-
 export interface PreviewItem {
   index: number;
   imageUrl: string;
@@ -53,6 +50,7 @@ export interface PreviewItem {
 export type DownloadState = "none" | "paused" | "wait" | "downloading" | "finished" | "failed";
 
 export interface DownloadItem {
+  failures?: { page: number; reason: string; retries: number }[];
   gid: number;
   token: string;
   title: string;
@@ -90,7 +88,7 @@ export interface AppSettings {
   reading_start_position: string;
   reading_vertical_preload: number;
   download_dir: string | null;
-  auto_mark_downloads: boolean;
+  download_index_enabled: boolean;
   download_threads: number;
   download_lookahead: boolean;
   download_always_original: boolean;
@@ -99,12 +97,15 @@ export interface AppSettings {
   download_archive_completed: boolean;
   download_interval_secs: number;
   rename_filter_terms: string[];
+  favorite_authors: string[];
   rename_scan_dir: string;
+  rename_scan_all: boolean;
   proxy_type: number;
   proxy_url: string | null;
   hosts_override: string;
   timeout_secs: number;
   max_retries: number;
+  queue_retries: number;
   image_cache_size_mb: number;
   custom_host: string | null;
   doh_url: string;

@@ -1,6 +1,8 @@
+import { invoke } from "@tauri-apps/api/core";
+import { DownloadRate } from "./DownloadRate";
 import { useSite } from "../lib/Site";
 import { galleryUrl } from "../lib/session";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   downloadDelete,
   downloadList,
@@ -25,11 +27,12 @@ const STATE_TEXT: Record<string, string> = {
   wait: "等待",
   downloading: "下载中",
   finished: "已完成",
-  failed: "失败",
+  failed: "失败已停止",
 };
 
 export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void }) {
   const site = useSite();
+  const [showFailures, setShowFailures] = useState(false);
   const [items, setItems] = useState<DownloadItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -38,6 +41,7 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
   const [page, setPage] = useState(0);
   const [busy, setBusy] = useState<number | null>(null);
   const [busyAll, setBusyAll] = useState(false);
+  const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [relabelFor, setRelabelFor] = useState<number[] | null>(null);
   const [deleteFor, setDeleteFor] = useState<number[] | null>(null);
@@ -118,8 +122,11 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
     });
   }, [items, labelFilter, keyword]);
 
+  const failures = items.filter((it) => it.state === "failed" || it.failures?.length);
   const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const scrollArea = useRef<HTMLDivElement>(null);
   const safePage = Math.min(page, pageCount - 1);
+  useEffect(() => { scrollArea.current?.scrollTo(0, 0); }, [safePage, pageSize]);
   const visible = useMemo(
     () => filtered.slice(safePage * pageSize, safePage * pageSize + pageSize),
     [filtered, safePage, pageSize],
@@ -142,6 +149,7 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
       .finally(() => setBusyAll(false));
   }, []);
 
+  const current = items.find(i => i.state === "downloading");
   const stats = useMemo(() => {
     const total = items.length;
     const completed = items.filter((i) => i.state === "finished").length;
@@ -196,7 +204,7 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
     setError(null);
     runBatch(deleteFor.map((gid) => () => downloadDelete(gid, erase)));
     setDeleteFor(null);
-    setSelected(new Set());
+    setSelected(prev => new Set([...prev].filter(id => !deleteFor.includes(id))));
   };
   const batchRelabel = () => {
     if (selectedGids.length) setRelabelFor(selectedGids.map((i) => i.gid));
@@ -205,7 +213,7 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
   const applyRelabel = (gids: number[], label: string) => {
     runBatch(gids.map((g) => () => downloadRelabel(g, label)));
     setRelabelFor(null);
-    setSelected(new Set());
+    setSelected(prev => new Set([...prev].filter(id => !gids.includes(id))));
   };
 
   const relabelCurrent =
@@ -216,6 +224,7 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
 
   return (
     <section className="page downloads">
+      <div className="dl-scroll" ref={scrollArea}>
       <h1 className="page-title">下载</h1>
 
       <div className="dl-stats">
@@ -223,6 +232,7 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
         <span>已完成 {stats.completed}</span>
         <span>下载中 {stats.active}</span>
         <span>等待 {stats.waiting}</span>
+        <DownloadRate key={current?.gid} task={current} />
       </div>
 
       <div className="dl-toolbar">
@@ -268,18 +278,6 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
         />
       </div>
 
-      {selected.size > 0 && (
-        <div className="dl-batchbar">
-          <span className="dl-batch-count">已选 {selected.size} 项</span>
-          <button disabled={busyAll} onClick={batchStart}>继续</button>
-          <button disabled={busyAll} onClick={batchStop}>暂停</button>
-          <button disabled={busyAll || !selectedGids.length} onClick={batchRelabel}>改标签</button>
-          <button className="danger" disabled={busyAll || !selectedGids.length} onClick={batchDelete}>删除</button>
-          <button className="ghost" disabled={busyAll} onClick={selectAll}>全选</button>
-          <button className="ghost" disabled={busyAll} onClick={clearSel}>取消选择</button>
-        </div>
-      )}
-
       {error && (
         <div className="state">
           <p>{error}</p>
@@ -299,8 +297,10 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
             key={d.gid}
             item={d}
             busy={busy === d.gid || busyAll}
+            selecting={selecting}
             checked={selected.has(d.gid)}
             showThumb={showThumb}
+            onMove={(gid, action, target) => run(gid, invoke("download_order", { gid, action, target }))}
             onToggle={() => toggle(d.gid)}
             onStart={() =>
               run(d.gid, downloadResume(d.gid))
@@ -313,14 +313,54 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
         ))}
       </div>
 
-      {pageCount > 1 && (
-        <div className="pagination">
+      </div>
+      <footer className="pagination dl-pagination">
           <div className="pagination-buttons">
             <button disabled={safePage <= 0} onClick={() => setPage(0)}>«</button>
             <button disabled={safePage <= 0} onClick={() => setPage(safePage - 1)}>‹</button>
             <span className="pagination-pos">{safePage + 1} / {pageCount}</span>
             <button disabled={safePage >= pageCount - 1} onClick={() => setPage(safePage + 1)}>›</button>
             <button disabled={safePage >= pageCount - 1} onClick={() => setPage(pageCount - 1)}>»</button>
+          </div>
+        <div className="dl-footer-actions">
+          {selecting && (
+            <div className="dl-batchbar" role="group" aria-label="批量操作">
+              <span className="dl-batch-count" aria-live="polite">已选 {selectedGids.length} 项</span>
+              <button disabled={busyAll || !selectedGids.some(i => ["paused", "failed", "none"].includes(i.state))} onClick={batchStart}>继续</button>
+              <button disabled={busyAll || !selectedGids.some(i => ["downloading", "wait"].includes(i.state))} onClick={batchStop}>暂停</button>
+              <button disabled={busyAll || !selectedGids.length} onClick={batchRelabel}>改标签</button>
+              <button className="danger" disabled={busyAll || !selectedGids.length} onClick={batchDelete}>删除</button>
+              <button disabled={busyAll || !filtered.length} onClick={selectAll}>全选</button>
+            </div>
+          )}
+          <button className={selecting ? "dl-label active" : "dl-label"} aria-expanded={selecting}
+            onClick={() => { clearSel(); setSelecting(!selecting); }}>
+            {selecting ? "取消选择" : "批量选择"}
+          </button>
+          <button className="dl-label" disabled={!failures.length} onClick={() => setShowFailures(true)}>
+            失败详情（{failures.length}）
+          </button>
+        </div>
+      </footer>
+      {showFailures && (
+        <div className="dl-modal-backdrop" onMouseDown={() => setShowFailures(false)}>
+          <div className="dl-modal dl-failures" role="dialog" aria-modal="true" aria-label="失败详情"
+            onMouseDown={(e) => e.stopPropagation()}
+            onKeyDown={(e) => { if (e.key === "Escape") setShowFailures(false); }}>
+            <div className="dl-modal-title">失败详情
+              <button autoFocus className="dl-label" onClick={() => setShowFailures(false)}>关闭</button>
+            </div>
+            <div className="dl-failure-list">
+              {!failures.length && <p>暂无失败记录</p>}
+              {failures.map((item) => (
+                <section key={item.gid}>
+                  <strong>{item.title}（{item.complete}/{item.total}）</strong>
+                  {item.failures?.length ? item.failures.map((f) => (
+                    <div key={f.page}>第 {f.page} 页 · {f.reason} · 本轮重试 {f.retries} 次</div>
+                  )) : <div>暂无单页失败记录</div>}
+                </section>
+              ))}
+            </div>
           </div>
         </div>
       )}
@@ -345,8 +385,10 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
 function DownloadRow({
   item,
   busy,
+  selecting,
   checked,
   showThumb,
+  onMove,
   onToggle,
   onStart,
   onStop,
@@ -356,8 +398,10 @@ function DownloadRow({
 }: {
   item: DownloadItem;
   busy: boolean;
+  selecting: boolean;
   checked: boolean;
   showThumb: boolean;
+  onMove: (gid: number, action: string, target?: number) => void;
   onToggle: () => void;
   onStart: () => void;
   onStop: () => void;
@@ -369,10 +413,10 @@ function DownloadRow({
   const active = item.state === "downloading";
 
   return (
-    <div className={`dl-row${checked ? " selected" : ""}`}>
-      <label className="dl-check">
-        <input type="checkbox" checked={checked} onChange={onToggle} />
-      </label>
+    <div data-wait={item.state === "wait" && !selecting ? item.gid : undefined} className={`dl-row${selecting ? " selectable" : ""}${checked ? " selected" : ""}`}
+      onClick={selecting ? e => {
+        if (!(e.target as Element).closest(".dl-row-actions, .dl-badge")) onToggle();
+      } : undefined}>
       {showThumb && (
         <div className="dl-thumb">
           {item.thumb ? (
@@ -383,7 +427,7 @@ function DownloadRow({
         </div>
       )}
       <div className="dl-row-main">
-        <button type="button" className="dl-row-title" title={item.title} onClick={onOpen}>
+        <button type="button" className="dl-row-title" title={item.title} aria-pressed={selecting ? checked : undefined} onClick={selecting ? undefined : onOpen}>
           {item.title}
         </button>
         <div className={`dl-badge ${active ? "active" : item.state}`}>
@@ -402,12 +446,26 @@ function DownloadRow({
         </span>
       </div>
       <div className="dl-row-actions">
+        {item.state === "wait" && !selecting && <>
+          <button title="拖动调整顺序" className="dl-grip" disabled={busy}
+            onPointerDown={e => { if (e.button === 0) e.currentTarget.setPointerCapture(e.pointerId); }}
+            onPointerUp={e => {
+              if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+              const target = Number(document.elementFromPoint(e.clientX, e.clientY)?.closest("[data-wait]")?.getAttribute("data-wait"));
+              if (target && target !== item.gid) onMove(item.gid, "move", target);
+            }}>⠿</button>
+          <select aria-label="调整队列顺序" value="" disabled={busy} onChange={e => onMove(item.gid, e.target.value)}>
+            <option value="" disabled>排序</option>
+            <option value="first">置顶</option><option value="up">上移</option>
+            <option value="down">下移</option><option value="last">队尾</option>
+          </select>
+        </>}
         {item.state === "failed" || item.state === "paused" || item.state === "none" ? (
           <button className="primary" onClick={onStart} disabled={busy}>继续</button>
         ) : active || item.state === "wait" ? (
           <button onClick={onStop} disabled={busy}>暂停</button>
         ) : item.state === "finished" ? (
-          <span className="dl-dir" title={item.dir}>已完成</span>
+          <button title="检查已有图片并补下载缺页" onClick={onStart} disabled={busy}>校验补缺</button>
         ) : null}
         <button onClick={onRelabel} disabled={busy}>改标签</button>
         <button onClick={onDelete} disabled={busy}>删除</button>

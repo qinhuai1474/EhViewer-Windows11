@@ -25,6 +25,10 @@ pub fn parse(body: &str, gid: u64, index: u32) -> EhResult<OnlinePage> {
     // <a href="...fullimg...">
     page.origin_image_url = find_origin_img(body);
     // var showkey="..."
+    static RELOAD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    page.reload_key = RELOAD.get_or_init(|| regex::Regex::new(
+        r#"\bnl\(\s*['"]([a-zA-Z0-9_-]{1,128})['"]\s*\)"#
+    ).unwrap()).captures(body).map(|m| m[1].to_owned());
     page.show_key = find_show_key(body);
 
     if page.image_url.is_empty() {
@@ -86,4 +90,13 @@ mod tests {
         let r = parse("<html><body>no image</body></html>", 1, 0);
         assert!(r.is_err());
     }
+}
+
+#[test]
+fn reload_key_is_private_and_bounded() {
+    let html = r#"<img src="mock" style=""><a onclick="return nl('replace_1')">"#;
+    let page = parse(html, 1, 0).unwrap();
+    assert_eq!(page.reload_key.as_deref(), Some("replace_1"));
+    assert!(!serde_json::to_string(&page).unwrap().contains("replace_1"));
+    assert!(parse(&html.replace("replace_1","a&b"),1,0).unwrap().reload_key.is_none());
 }

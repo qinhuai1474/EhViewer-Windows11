@@ -39,19 +39,11 @@ export function DetailPage({ item, onBack, onPreviews, onRead }: Props) {
   const d = detail;
   const title = showJpn && d?.titleJpn ? d.titleJpn : (d?.title ?? item.title);
 
-  // Extract author / language / circle from the namespaced detail tags so the
-  // rename pipeline can work offline later. Author priority: artist > group >
-  // uploader.
-  const nsTags = new Map<string, string[]>(
-    (d?.tags ?? []).map((g) => [
-      String(g.name ?? "").replace(/:$/i, "").trim().toLowerCase(),
-      (g.tags ?? []) as string[],
-    ]),
-  );
-  const artistFrom = nsTags.get("artist")?.[0] ?? "";
-  const groupFrom = nsTags.get("group")?.[0] ?? nsTags.get("circle")?.[0] ?? "";
-  const languageFrom = nsTags.get("language")?.[0] ?? d?.language ?? "";
-  const author = artistFrom || groupFrom || d?.uploader || "";
+  // Raw credits are captured before tag translation. List metadata can fill
+  // gaps when the detail page does not include the same tags.
+  const artist = d?.artist || item.artist || "";
+  const circle = d?.circle || item.circle || "";
+  const language = d?.tags.find(g => g.name.trim().replace(/:$/, "").toLowerCase() === "language")?.tags[0] || d?.language || "";
 
   const onDownload = () => {
     if (!d) return;
@@ -63,13 +55,12 @@ export function DetailPage({ item, onBack, onPreviews, onRead }: Props) {
       item.token,
       d.title || item.title,
       "",
-      author,
-      languageFrom,
-      groupFrom,
+      artist,
+      language,
+      circle,
       d.pages,
       canonical,
       d.thumb || "",
-      item.markerSource && { ...item.markerSource, posted: item.posted || d.posted },
     )
       .then(() => setDlMsg("已加入下载队列"))
       .catch((e) => setDlMsg("下载失败：" + String(e)));
@@ -101,6 +92,8 @@ export function DetailPage({ item, onBack, onPreviews, onRead }: Props) {
               </label>
               <ul className="v-meta-list">
                 <Meta label="分类" value={d.category} />
+                {artist && <Meta label="作者" value={artist} />}
+                {circle && <Meta label="社团" value={circle} />}
                 <Meta label="上传者" value={d.uploader} />
                 <Meta label="发布时间" value={d.posted} />
                 <Meta label="语言" value={d.language} />

@@ -4,6 +4,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum EhError {
+    #[error("下载磁盘空间不足")]
+    StorageFull,
     /// The site returned HTTP 509 (bandwidth exceeded for anonymous users).
     #[error("流量额度已用尽（509），请稍后再试")]
     BandwidthExceeded,

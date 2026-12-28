@@ -326,6 +326,7 @@ pub(super) async fn check_current_home() -> Result<(u16, String), &'static str> 
     }
     let fresh = build_client().await.map_err(|_| "请检查网络配置")?;
     let response = fresh.get(&url).headers(build_headers(&url, &url))
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
         .send().await.map_err(|_| "连接失败，请检查网络")?;
     let code = response.status().as_u16();
     let body = response.text().await.map_err(|_| "无法读取首页")?;
@@ -334,6 +335,10 @@ pub(super) async fn check_current_home() -> Result<(u16, String), &'static str> 
 
 async fn checked_response(request: reqwest::RequestBuilder) -> EhResult<reqwest::Response> {
     cooldown::permit().await?;
+    send_checked(request).await
+}
+
+async fn send_checked(request: reqwest::RequestBuilder) -> EhResult<reqwest::Response> {
     let response = request.send().await.map_err(|e| EhError::Network(e.without_url().to_string()))?;
     if let Some(error) = EhError::status(response.status().as_u16()) {
         if matches!(error, EhError::Denied(_) | EhError::Limited | EhError::BandwidthExceeded) {
@@ -359,31 +364,66 @@ fn check_image_response(bytes: &[u8]) -> EhResult<()> {
     Ok(())
 }
 
+// The page downloader owns its own retry budget and never enters this loop.
+// Expand the request in place so each attempt can reborrow the progress callback.
+macro_rules! retry_transient {
+    ($max:expr, $request:expr, $prepare:expr, $delay:expr $(,)?) => {{
+        cooldown::interruptible(async {
+            let max = $max;
+            let mut attempt = 0u32;
+            loop {
+                match ($request).await {
+                    Err(e) if attempt < max && e.is_transient() => {
+                        attempt += 1;
+                        ($prepare)();
+                        tokio::time::sleep(($delay)(u64::from(attempt))).await;
+                    }
+                    result => break result,
+                }
+            }
+        })
+    }};
+}
+
+// Preview and page requests inside a download share the outer page budget.
+// Task scope prevents concurrent reader/list requests inheriting this setting.
+tokio::task_local! { pub(crate) static DOWNLOAD_RESOLVE: (); }
+
+pub(crate) fn text_retries() -> u32 {
+    if DOWNLOAD_RESOLVE.try_with(|_| ()).is_ok() { 0 } else { max_retries() }
+}
+
 /// GET a URL and return its body as text, classifying known EH errors. Transient
 /// failures (network) are retried a few times with jittered backoff so a
 /// bandwidth hiccup doesn't immediately fail list/detail loads.
 pub async fn get_text(url: &str, referer: Option<&str>) -> EhResult<String> {
-    cooldown::interruptible(async {
-        let max = max_retries();
-        let mut attempt = 0u32;
-        loop {
-            match get_text_once(url, referer).await {
-                Ok(body) => return Ok(body),
-                Err(e) if e.is_transient() && attempt < max => {
-                    attempt += 1;
-                    // Escalate DNS resolution (DoH + system DNS) and force a fresh
-                    // client build so a stale/blocked pinned IP doesn't keep failing.
-                    dns::set_allow_network_resolve(true);
-                    invalidate_client();
-                    tokio::time::sleep(backoff_delay(attempt as u64)).await;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }).await
+    retry_transient!(
+        text_retries(),
+        get_text_once(url, referer),
+        || { dns::set_allow_network_resolve(true); invalidate_client(); },
+        backoff_delay,
+    ).await
+}
+
+pub(crate) static TRANSFERRED: std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
+async fn download_page_slot(){
+    use tokio::time::{Instant,Duration};
+    static NEXT: tokio::sync::Mutex<Option<Instant>>=tokio::sync::Mutex::const_new(None);
+    let mut slot=NEXT.lock().await;
+    if let Some(t)=*slot {tokio::time::sleep_until(t).await}
+    *slot=Some(Instant::now()+Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn download_page_spacing(){
+    let start=tokio::time::Instant::now();
+    tokio::join!(download_page_slot(),download_page_slot());
+    assert!(start.elapsed()>=std::time::Duration::from_secs(1));
 }
 
 async fn get_text_once(url: &str, referer: Option<&str>) -> EhResult<String> {
+    if DOWNLOAD_RESOLVE.try_with(|_|()).is_ok(){ download_page_slot().await; }
     let headers = build_headers(url, referer.map(str::to_owned).unwrap_or_else(default_referer).as_str());
     let resp = checked_response(client().await
         .get(url)
@@ -427,27 +467,86 @@ pub async fn ensure_image_host(url: &str) {
 /// network failures (Cloudflare resets, etc.) are retried so a single hiccup
 /// doesn't break thumbnails/images.
 pub async fn get_bytes(url: &str, referer: Option<&str>) -> EhResult<Vec<u8>> {
+    fetch_bytes(url, referer, None).await
+}
+
+type Foreground<'a> = &'a (dyn Fn() -> bool + Sync);
+
+pub(crate) async fn get_thumbnail(url: &str, visible: Foreground<'_>) -> EhResult<Vec<u8>> {
+    fetch_bytes(url, None, Some(visible)).await
+}
+
+fn thumbnail_cdn(url: &str) -> bool {
+    super::url::url_host(url).is_some_and(|host| host == "ehgt.org" || host.ends_with(".ehgt.org"))
+}
+
+async fn fetch_bytes(url: &str, referer: Option<&str>, visible: Option<Foreground<'_>>) -> EhResult<Vec<u8>> {
+    retry_transient!(
+        max_retries(),
+        get_bytes_once(url, referer, visible),
+        || {},
+        backoff_delay,
+    ).await
+}
+
+/// One attempt. Queue pacing is separate from header and read deadlines.
+pub(crate) async fn download_image(url: &str, referer: &str, idle: std::time::Duration) -> EhResult<Vec<u8>> {
+    use tokio::time::timeout;
+    if !super::url::is_allowed_image_url(url) {
+        return Err(EhError::Parse("图片地址无效".into()));
+    }
     cooldown::interruptible(async {
-        let max = max_retries();
-        let mut attempt = 0u32;
-        loop {
-            match get_bytes_once(url, referer).await {
-                Ok(bytes) => return Ok(bytes),
-                Err(e) if e.is_transient() && attempt < max => {
-                    attempt += 1;
-                    tokio::time::sleep(backoff_delay(attempt as u64)).await;
-                }
-                Err(e) => return Err(e),
-            }
+        timeout(idle, ensure_image_host(url)).await
+            .map_err(|_| EhError::Network("域名解析超时".into()))?;
+        cooldown::permit().await?;
+        // Override the shared client's whole-request timeout for active streams.
+        let request = client().await.get(url).headers(build_headers(url, referer))
+            .timeout(std::time::Duration::from_secs(3600));
+        let mut response = timeout(idle, send_checked(request)).await
+            .map_err(|_| EhError::Network("连接超时".into()))??;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = timeout(idle, response.chunk()).await
+            .map_err(|_| EhError::Network("传输超时".into()))?
+            .map_err(|_| EhError::Network("传输中断".into()))? {
+            TRANSFERRED.fetch_add(chunk.len() as u64,std::sync::atomic::Ordering::Relaxed);
+            bytes.extend_from_slice(&chunk);
         }
+        check_image_response(&bytes)?;
+        Ok(bytes)
     }).await
 }
 
-async fn get_bytes_once(url: &str, referer: Option<&str>) -> EhResult<Vec<u8>> {
+async fn get_bytes_once(
+    url: &str,
+    referer: Option<&str>,
+    visible: Option<Foreground<'_>>,
+) -> EhResult<Vec<u8>> {
     let headers = build_headers(url, referer.map(str::to_owned).unwrap_or_else(default_referer).as_str());
-    let resp = checked_response(client().await
-        .get(url)
-        .headers(headers)).await?;
+    let request = client().await.get(url).headers(headers);
+    let Some(visible) = visible else {
+        return read_checked_image(checked_response(request).await?).await;
+    };
+    let _slot = thumbnail_slot(url, visible).await?;
+    read_checked_image(send_checked(request).await?).await
+}
+
+async fn thumbnail_slot(
+    url: &str,
+    visible: Foreground<'_>,
+) -> EhResult<Option<tokio::sync::SemaphorePermit<'static>>> {
+    let slot = if thumbnail_cdn(url) {
+        Some(cooldown::thumbnail_permit().await?)
+    } else {
+        cooldown::permit().await?;
+        None
+    };
+    if !visible() {
+        return Err(EhError::Internal("后台暂停缩略图加载".into()));
+    }
+    Ok(slot)
+}
+
+async fn read_checked_image(resp: reqwest::Response) -> EhResult<Vec<u8>> {
     let bytes = resp
         .bytes()
         .await
@@ -468,20 +567,12 @@ pub async fn get_bytes_with_progress<F>(
 where
     F: FnMut(u64, u64),
 {
-    cooldown::interruptible(async {
-        let max = max_retries();
-        let mut attempt = 0u32;
-        loop {
-            match get_bytes_once_with_progress(url, referer, &mut on_progress).await {
-                Ok(bytes) => return Ok(bytes),
-                Err(e) if e.is_transient() && attempt < max => {
-                    attempt += 1;
-                    tokio::time::sleep(backoff_delay(attempt as u64)).await;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }).await
+    retry_transient!(
+        max_retries(),
+        get_bytes_once_with_progress(url, referer, &mut on_progress),
+        || {},
+        backoff_delay,
+    ).await
 }
 
 async fn get_bytes_once_with_progress<F>(
@@ -539,6 +630,33 @@ pub async fn post_json(url: &str, body: &serde_json::Value) -> EhResult<String> 
 mod tests {
     use super::*;
     use std::sync::MutexGuard;
+
+    #[test]
+    fn only_dedicated_cdn_hosts_get_thumbnail_slots() {
+        assert!(thumbnail_cdn("https://ehgt.org/a.jpg"));
+        assert!(thumbnail_cdn("https://preview.ehgt.org/a.jpg"));
+        assert!(!thumbnail_cdn("https://e-hentai.org/t/a.jpg"));
+        assert!(!thumbnail_cdn("https://ehgt.org.example.org/a.jpg"));
+        assert!(!thumbnail_cdn("https://other-ehgt.org/a.jpg"));
+    }
+
+    #[tokio::test]
+    async fn queued_cover_checks_visibility_after_waiting() {
+        use std::sync::atomic::AtomicBool;
+        let shown = AtomicBool::new(true);
+        let visible = || shown.load(Ordering::SeqCst);
+        let url = "https://ehgt.org/a.jpg";
+        let mut slots = Vec::new();
+        for _ in 0..4 {
+            slots.push(thumbnail_slot(url, &visible).await.unwrap().unwrap());
+        }
+        let queued = thumbnail_slot(url, &visible);
+        tokio::pin!(queued);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), &mut queued).await.is_err());
+        shown.store(false, Ordering::SeqCst);
+        drop(slots);
+        assert!(matches!(queued.await, Err(EhError::Internal(_))));
+    }
 
     static PROXY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -619,5 +737,29 @@ mod tests {
         assert!(h.contains_key(reqwest::header::USER_AGENT));
         // Reset the shared global so parallel tests are unaffected.
         set_session_cookies(vec![]);
+    }
+}
+
+#[tokio::test]
+async fn retry_budget_counts_only_transient_failures() {
+    for (limit, expected) in [(0, 1), (1, 2), (5, 3)] {
+        let mut calls = 0;
+        let mut resets = 0;
+        let result: EhResult<i32> = retry_transient!(limit, async {
+            calls += 1;
+            if calls < 3 { Err(EhError::Network("test".into())) } else { Ok(42) }
+        }, || resets += 1, |_| std::time::Duration::ZERO).await;
+        assert_eq!((calls, resets), (expected, expected - 1));
+        assert_eq!(result.ok(), (expected == 3).then_some(42));
+    }
+}
+
+#[tokio::test]
+async fn restrictions_and_parse_errors_never_back_off() {
+    for code in [401, 403, 429, 509, 0] {
+        let result: EhResult<()> = retry_transient!(5, async {
+            Err(if code == 0 { EhError::Parse("test".into()) } else { EhError::status(code).unwrap() })
+        }, || panic!("unexpected retry"), |_| std::time::Duration::ZERO).await;
+        assert!(result.is_err());
     }
 }
