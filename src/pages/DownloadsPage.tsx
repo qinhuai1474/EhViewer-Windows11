@@ -1,8 +1,7 @@
-import { invoke } from "@tauri-apps/api/core";
 import { DownloadRate } from "./DownloadRate";
 import { useSite } from "../lib/Site";
 import { galleryUrl } from "../lib/session";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   downloadDelete,
   downloadList,
@@ -20,6 +19,8 @@ import "./downloads.css";
 
 const DEFAULT_PAGE_SIZE = 9;
 const DEFAULT_LABEL = "默认";
+// Kept in memory only, so search text never goes to disk.
+const position = {label:DEFAULT_LABEL, keyword:"", page:0, top:0, status:"",size:DEFAULT_PAGE_SIZE};
 
 const STATE_TEXT: Record<string, string> = {
   none: "未开始",
@@ -36,9 +37,11 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
   const [items, setItems] = useState<DownloadItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [labelFilter, setLabelFilter] = useState<string>(DEFAULT_LABEL);
-  const [keyword, setKeyword] = useState("");
-  const [page, setPage] = useState(0);
+  const [labelFilter, setLabelFilter] = useState<string>(position.label);
+  const [keyword, setKeyword] = useState(position.keyword);
+  const [status,setStatus]=useState(position.status);
+  const [ready,setReady]=useState(false);
+  const [page, setPage] = useState(position.page);
   const [busy, setBusy] = useState<number | null>(null);
   const [busyAll, setBusyAll] = useState(false);
   const [selecting, setSelecting] = useState(false);
@@ -46,7 +49,7 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
   const [relabelFor, setRelabelFor] = useState<number[] | null>(null);
   const [deleteFor, setDeleteFor] = useState<number[] | null>(null);
   const [showThumb, setShowThumb] = useState(false);
-  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
+  const [pageSize, setPageSize] = useState(position.size);
 
   useEffect(() => {
     settingsGet()
@@ -58,7 +61,7 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
             : DEFAULT_PAGE_SIZE,
         );
       })
-      .catch(() => {});
+      .catch(() => {}).finally(()=>setReady(true));
   }, []);
 
   const refresh = useCallback(() => {
@@ -105,14 +108,15 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
   }, [items]);
 
   useEffect(() => {
-    if (!labels.includes(labelFilter)) setLabelFilter(DEFAULT_LABEL);
-  }, [labels, labelFilter]);
+    if (!loading && labelFilter && !labels.includes(labelFilter)) setLabelFilter(DEFAULT_LABEL);
+  }, [labels, labelFilter, loading]);
 
   const filtered = useMemo(() => {
     const kw = keyword.trim().toLowerCase();
     return items.filter((i) => {
       const inLabel = (i.label || DEFAULT_LABEL) === labelFilter;
-      if (!inLabel) return false;
+      if (labelFilter && !inLabel) return false;
+      if (status && i.state !== status) return false;
       if (!kw) return true;
       return (
         i.title.toLowerCase().includes(kw) ||
@@ -120,21 +124,27 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
         String(i.gid).includes(kw)
       );
     });
-  }, [items, labelFilter, keyword]);
+  }, [items, labelFilter, keyword,status]);
 
   const failures = items.filter((it) => it.state === "failed" || it.failures?.length);
   const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
   const scrollArea = useRef<HTMLDivElement>(null);
   const safePage = Math.min(page, pageCount - 1);
-  useEffect(() => { scrollArea.current?.scrollTo(0, 0); }, [safePage, pageSize]);
+  useLayoutEffect(()=>{
+    if(loading || !ready || !scrollArea.current)return;
+    const same=position.page===safePage && position.label===labelFilter && position.keyword===keyword && position.status===status && position.size===pageSize;
+    const el=scrollArea.current;
+    el.scrollTop=same?position.top:0;
+    Object.assign(position,{page:safePage,label:labelFilter,keyword,status,size:pageSize,top:el.scrollTop});
+    if(page!==safePage)setPage(safePage);
+    return ()=>{position.top=el.scrollTop};
+  },[loading,ready,safePage,page,pageSize,labelFilter,keyword,status]);
   const visible = useMemo(
     () => filtered.slice(safePage * pageSize, safePage * pageSize + pageSize),
     [filtered, safePage, pageSize],
   );
 
-  useEffect(() => {
-    setPage(0);
-  }, [pageSize]);
+
 
   const run = useCallback((gid: number, p: Promise<unknown>) => {
     setBusy(gid);
@@ -228,15 +238,17 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
       <h1 className="page-title">下载</h1>
 
       <div className="dl-stats">
-        <span>共 {stats.total}</span>
-        <span>已完成 {stats.completed}</span>
-        <span>下载中 {stats.active}</span>
-        <span>等待 {stats.waiting}</span>
+        {[["","共",stats.total],["finished","已完成",stats.completed],["downloading","下载中",stats.active],["wait","等待",stats.waiting],
+          ["paused","已暂停",items.filter(i=>i.state==="paused").length],["failed","失败",items.filter(i=>i.state==="failed").length]
+        ].map(([key,title,count])=><button key={key} aria-pressed={status===key} onClick={()=>{
+          setStatus(String(key));setLabelFilter("");setKeyword("");setPage(0);scrollArea.current?.scrollTo(0,0);
+        }}>{title} {count}</button>)}
         <DownloadRate key={current?.gid} task={current} />
       </div>
 
       <div className="dl-toolbar">
         <div className="dl-labels">
+          <button className={labelFilter?"dl-label":"dl-label active"} onClick={()=>{setLabelFilter("");setPage(0)}}>全部标签</button>
           <button
             className={`dl-label ${labelFilter === DEFAULT_LABEL && !keyword ? "active" : ""}`}
             onClick={() => {
@@ -287,7 +299,7 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
       {!error && loading && <div className="state">加载下载列表…</div>}
       {!error && !loading && filtered.length === 0 && (
         <div className="state">
-          <p>{keyword || labelFilter !== DEFAULT_LABEL ? "没有匹配的下载" : "还没有下载。可在画廊详情页点击「下载」加入队列。"}</p>
+          <p>{keyword || status || labelFilter !== DEFAULT_LABEL ? "没有匹配的下载" : "还没有下载。可在画廊详情页点击「下载」加入队列。"}</p>
         </div>
       )}
 
@@ -300,7 +312,6 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
             selecting={selecting}
             checked={selected.has(d.gid)}
             showThumb={showThumb}
-            onMove={(gid, action, target) => run(gid, invoke("download_order", { gid, action, target }))}
             onToggle={() => toggle(d.gid)}
             onStart={() =>
               run(d.gid, downloadResume(d.gid))
@@ -388,7 +399,6 @@ function DownloadRow({
   selecting,
   checked,
   showThumb,
-  onMove,
   onToggle,
   onStart,
   onStop,
@@ -401,7 +411,6 @@ function DownloadRow({
   selecting: boolean;
   checked: boolean;
   showThumb: boolean;
-  onMove: (gid: number, action: string, target?: number) => void;
   onToggle: () => void;
   onStart: () => void;
   onStop: () => void;
@@ -411,9 +420,8 @@ function DownloadRow({
 }) {
   const pct = item.total > 0 ? Math.round((item.complete / item.total) * 100) : 0;
   const active = item.state === "downloading";
-
   return (
-    <div data-wait={item.state === "wait" && !selecting ? item.gid : undefined} className={`dl-row${selecting ? " selectable" : ""}${checked ? " selected" : ""}`}
+    <div className={`dl-row${selecting ? " selectable" : ""}${checked ? " selected" : ""}`}
       onClick={selecting ? e => {
         if (!(e.target as Element).closest(".dl-row-actions, .dl-badge")) onToggle();
       } : undefined}>
@@ -446,20 +454,6 @@ function DownloadRow({
         </span>
       </div>
       <div className="dl-row-actions">
-        {item.state === "wait" && !selecting && <>
-          <button title="拖动调整顺序" className="dl-grip" disabled={busy}
-            onPointerDown={e => { if (e.button === 0) e.currentTarget.setPointerCapture(e.pointerId); }}
-            onPointerUp={e => {
-              if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
-              const target = Number(document.elementFromPoint(e.clientX, e.clientY)?.closest("[data-wait]")?.getAttribute("data-wait"));
-              if (target && target !== item.gid) onMove(item.gid, "move", target);
-            }}>⠿</button>
-          <select aria-label="调整队列顺序" value="" disabled={busy} onChange={e => onMove(item.gid, e.target.value)}>
-            <option value="" disabled>排序</option>
-            <option value="first">置顶</option><option value="up">上移</option>
-            <option value="down">下移</option><option value="last">队尾</option>
-          </select>
-        </>}
         {item.state === "failed" || item.state === "paused" || item.state === "none" ? (
           <button className="primary" onClick={onStart} disabled={busy}>继续</button>
         ) : active || item.state === "wait" ? (

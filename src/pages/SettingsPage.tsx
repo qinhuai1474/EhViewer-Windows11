@@ -1,6 +1,8 @@
+import { invoke } from "@tauri-apps/api/core";
 import { byName } from "../lib/nameOrder";
 import { SplitPicker } from "./SplitGallery";
-import { useEffect, useState } from "react";
+import { categories, previewRow } from "../lib/renamePreview";
+import { useEffect, useMemo, useState } from "react";
 import {
   cookieSave,
   cookieVerify,
@@ -276,12 +278,12 @@ export function SettingsPage() {
     }
   };
 
-  const confirmRename = async () => {
+  const confirmRename = async (rows: number[]) => {
     if (!renamePreview) return;
     setRenameBusy(true);
     setErr(null);
     try {
-      const r = await renameGalleryDirs(false);
+      const r = await renameGalleryDirs(false,rows);
       setRenamePreview(null);
       setFlash(`已重命名 ${r.renamed} 项（跳过 ${r.skipped}，失败 ${r.failed}）`);
     } catch (e) {
@@ -351,14 +353,7 @@ export function SettingsPage() {
           {s.rename_scan_all ? "递归处理含图片或画廊标记的子目录，包括已改名的画廊。" : "仅处理带画廊标记的 gid-标题 文件夹。"}
           成功改名后移出对应下载记录，保留图片。
         </p>
-        <div className="st-grid" style={{ marginTop: 10 }}>
-          <TextSetting
-            label="扫描目录（固定路径）"
-            value={s.rename_scan_dir ?? ""}
-            placeholder="留空使用下载根目录"
-            onChange={(v) => apply("rename_scan_dir", v)}
-          />
-        </div>
+        <ScanPath value={s.rename_scan_dir ?? ""} save={v=>apply("rename_scan_dir",v)} error={setErr} />
         <CollapseSection title="收藏作者标签">
           <fieldset className="rn-library" disabled={savingTerms || renameBusy}>
             {authors.length > 0 && <div className="rn-terms">
@@ -559,6 +554,7 @@ export function SettingsPage() {
           <NumberSetting label="下载页每页条数（默认 9）" value={s.download_list_page_size} onChange={(v) => apply("download_list_page_size", Math.max(1, Math.round(v)))} />
           <SwitchSetting label="下载页显示缩略图" checked={s.download_show_thumb} onChange={(v) => apply("download_show_thumb", v)} />
           <SwitchSetting label="建立已下载画廊索引" checked={s.download_index_enabled} onChange={(v) => apply("download_index_enabled", v)} />
+          <IndexTools enabled={s.download_index_enabled} />
           <SwitchSetting label="已完成归档" checked={s.download_archive_completed} onChange={(v) => apply("download_archive_completed", v)} />
         </div>
         <p className="st-hint">
@@ -654,16 +650,37 @@ function RenamePreviewModal({
 }: {
   report: RenameReport;
   busy: boolean;
-  onConfirm: () => void;
+  onConfirm: (rows:number[]) => void;
   onClose: () => void;
 }) {
+  const [filter, setFilter] = useState("全部");
+  const rows = useMemo(() => report.entries.map(previewRow), [report.entries]);
+  const [selected, setSelected] = useState(() => new Set(rows.filter(r => r.selectable).map(r => r.i)));
+  const visible = filter === "全部" ? rows : rows.filter(r => r.category === filter);
+  const available = visible.filter(r => r.selectable).map(r => r.i);
+  const allSelected = available.length > 0 && available.every(i => selected.has(i));
+  const toggle = (ids: number[], remove: boolean) => {
+    if (busy) return;
+    setSelected(prev => {
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (remove) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+  };
   return (
-    <div className="rn-modal-backdrop" onMouseDown={onClose}>
-      <div className="rn-modal" onMouseDown={(e) => e.stopPropagation()}>
+    <div className="rn-modal-backdrop" onMouseDown={busy ? undefined : onClose}>
+      <div className="rn-modal" role="dialog" aria-modal="true" aria-label="重命名预览" onMouseDown={e => e.stopPropagation()}>
         <div className="rn-modal-title">
-          重命名预览（将重命名 {report.renamed} 项
-          {report.skipped > 0 ? `，跳过 ${report.skipped} 项` : ""}
-          {report.failed > 0 ? `，失败 ${report.failed} 项` : ""}）
+          <span>重命名预览</span>
+          <select aria-label="筛选重命名预览" value={filter} onChange={e=>setFilter(e.target.value)}>
+            {categories.map(label => <option key={label}>{label}</option>)}
+          </select>
+          <button disabled={busy || !available.length} onClick={() => toggle(available, allSelected)}>
+            {allSelected ? "取消全选" : "全选"}
+          </button>
         </div>
         <div className="rn-modal-scroll">
           <table className="rn-preview">
@@ -675,27 +692,37 @@ function RenamePreviewModal({
               </tr>
             </thead>
             <tbody>
-              {report.entries.map((e, i) => (
-                <tr key={`${e.gid}-${i}`}>
+              {visible.map(({ e, i, selectable, text }) => (
+                <tr key={`${e.gid}-${i}`}
+                  className={selectable ? "rn-choice" : undefined}
+                  aria-selected={selectable ? selected.has(i) : undefined}
+                  tabIndex={selectable && !busy ? 0 : undefined}
+                  onClick={selectable ? () => toggle([i], selected.has(i)) : undefined}
+                  onKeyDown={event => {
+                    if (event.key === " " || event.key === "Enter") {
+                      event.preventDefault();
+                      if (selectable && !event.repeat) toggle([i], selected.has(i));
+                    }
+                  }}>
                   <td className={`rn-old${e.status === "skipped" ? " skip" : ""}`}>{e.oldName}</td>
                   <td className="rn-new">{e.newName || "—"}</td>
-                  <td className={`rn-status ${e.status}`}>
-                    {e.status === "renamed" ? "改名" : e.status === "skipped" ? "跳过" : "失败"}
-                    {e.reason ? <span className="rn-reason">{e.reason}</span> : null}
+                  <td className={`rn-status ${selectable && e.collision ? "collision" : e.status}`}>
+                    {text}
                   </td>
                 </tr>
               ))}
-              {report.entries.length === 0 && (
+              {visible.length === 0 && (
                 <tr>
-                  <td colSpan={3} className="rn-empty">扫描目录内未发现可重命名的画廊。</td>
+                  <td colSpan={3} className="rn-empty">没有符合条件的画廊。</td>
                 </tr>
               )}
             </tbody>
           </table>
         </div>
         <div className="rn-modal-actions">
+          <span aria-live="polite">将重命名 {selected.size} 项</span>
           <button onClick={onClose} disabled={busy}>取消</button>
-          <button className="danger" onClick={onConfirm} disabled={busy || report.renamed === 0}>
+          <button className="danger" onClick={()=>onConfirm([...selected])} disabled={busy || !selected.size}>
             {busy ? "处理中…" : "确认重命名"}
           </button>
         </div>
@@ -793,4 +820,39 @@ function TextAreaSetting(props: { label: string; value: string; placeholder?: st
       />
     </label>
   );
+}
+
+function ScanPath({value,save,error}:{value:string;save:(v:string)=>void;error:(v:string)=>void}) {
+  const [path,setPath]=useState(value);
+  useEffect(()=>setPath(value),[value]);
+  return <div className="scan-path">
+    <label htmlFor="scan-dir">扫描目录（固定路径）</label>
+    <div>
+      <input id="scan-dir" value={path} placeholder="留空使用下载根目录" onChange={e=>setPath(e.target.value)}
+        onBlur={()=>{if(path!==value)save(path)}} onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur()}} />
+      <button title="打开所在文件夹" aria-label="打开所在文件夹" onClick={()=>invoke("open_scan_folder",{path}).catch(e=>error(String(e)))}>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round"><path d="M3 19V5h7l2 3h9v3M3 19l3-8h17l-3 8Z"/></svg>
+      </button>
+    </div>
+  </div>;
+}
+
+function IndexTools({enabled}:{enabled:boolean}){
+  const [stats,setStats]=useState<[number,number]>();
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState("");
+  async function run(action:string){
+    if(action!=="stats"&&!window.confirm(action==="clear"?"清空已下载索引？保留图片和下载队列。":"用已完成任务和本地画廊标记替换索引？无法找到的旧记录将移除。"))return;
+    setBusy(true);setError("");
+    try{setStats(await invoke<[number,number]>("manage_index",{action}))}
+    catch(e){setError(String(e))}finally{setBusy(false)}
+  }
+  useEffect(()=>{void run("stats")},[enabled]);
+  return <div className="st-actions index-tools">
+    <span>{busy?"处理中…":stats?stats[0]+" 条 · 约 "+(stats[1]/1024).toFixed(1)+" KiB":""}</span>
+    <button disabled={busy} onClick={()=>run("stats")}>刷新</button>
+    <button disabled={busy||!enabled} onClick={()=>run("rebuild")}>重建索引</button>
+    <button disabled={busy} onClick={()=>run("clear")}>清空索引</button>
+    {error&&<span role="alert">{error}</span>}
+  </div>
 }

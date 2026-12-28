@@ -115,6 +115,7 @@ export interface RenameEntry {
   gid: number;
   oldName: string;
   newName: string;
+  collision: number;
   status: RenameStatus;
   reason?: string | null;
 }
@@ -133,11 +134,11 @@ export const DEFAULT_RENAME_TERMS = renameGroups.flatMap(group => group.terms);
  *  only computes before/after names; `false` renames previewed gallery folders.
  *  Queue records are removed when present; off-queue folders are renamed in
  *  place. The scan root is `rename_scan_dir` (empty = download root). */
-export function renameGalleryDirs(preview: boolean): Promise<RenameReport> {
+export function renameGalleryDirs(preview: boolean, selected?: number[]): Promise<RenameReport> {
   if (import.meta.env.DEV && isMock()) {
     return Promise.resolve({ entries: [], renamed: 0, skipped: 0, failed: 0 });
   }
-  return invoke<RenameReport>("rename_download_dirs", { preview });
+  return invoke<RenameReport>("rename_download_dirs", { preview, selected });
 }
 
 export function downloadResume(gid: number): Promise<void> {

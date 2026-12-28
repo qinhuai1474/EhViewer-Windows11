@@ -36,6 +36,7 @@ pub struct RenameEntry {
     pub old_name: String,
     /// Post-rename folder basename, e.g. `[Author Name] My Gallery Volume 1`.
     pub new_name: String,
+    pub collision: u64,
     /// `renamed` | `skipped` | `failed`.
     pub status: String,
     /// Human-readable reason for skipped / failed entries.

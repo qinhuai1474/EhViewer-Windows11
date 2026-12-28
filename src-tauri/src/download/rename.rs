@@ -7,7 +7,7 @@ use std::fs;
 pub(super) struct Action {
     from: PathBuf,
     to: PathBuf,
-    row: usize,
+    pub(super) row: usize,
     queued: Option<u64>,
     marker: Option<u64>,
 }
@@ -211,6 +211,7 @@ impl Scan<'_> {
                 .to_string_lossy()
                 .into_owned(),
             new_name: String::new(),
+            collision: 0,
             status: "skipped".into(),
             reason: None,
         };
@@ -231,7 +232,7 @@ impl Scan<'_> {
                     loop {
                         let key = candidate.to_lowercase();
                         if key == name.to_lowercase() {
-                            entry.reason = Some("名称未变化".into());
+                            entry.reason = Some("重命名无变化跳过".into());
                             break;
                         }
                         let to = path.with_file_name(&candidate);
@@ -241,6 +242,7 @@ impl Scan<'_> {
                                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
                         {
                             used.insert(key);
+                            entry.collision = n;
                             entry.new_name = candidate;
                             entry.status = "renamed".into();
                             self.plan.moves.push(Action {
@@ -341,6 +343,12 @@ mod tests {
         assert_eq!(p.moves.len(), 1);
         let new = root.join("[Artist] Book Vol. 2 2020-2025 1");
         assert_eq!(p.moves[0].to, new);
+        assert_eq!(p.report.entries[p.moves[0].row].collision, 1);
+        assert!(p.report.entries.iter().any(|e| e.reason.as_deref()==Some("重命名无变化跳过")));
+        fs::create_dir(&new).unwrap();
+        let second = plan(&db,&s).unwrap();
+        assert_eq!(second.report.entries[second.moves[0].row].collision, 2);
+        fs::remove_dir(&new).unwrap();
         run(&db, p);
         assert_eq!(fs::read(original.join("page.JPG")).unwrap(), b"fixture");
         assert_eq!(fs::read(new.join("page.JPG")).unwrap(), b"animated");

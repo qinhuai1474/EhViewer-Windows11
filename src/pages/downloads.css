@@ -19,9 +19,6 @@
 .dl-scroll > * { flex-shrink: 0; }
 
 .dl-rate { margin-left: auto; font-variant-numeric: tabular-nums; }
-.dl-row-actions .dl-grip { cursor: grab; touch-action: none; user-select: none; }
-.dl-row-actions .dl-grip:active { cursor: grabbing; }
-.dl-row-actions select { background: var(--color-bg-card); color: inherit; border: 1px solid var(--color-border); border-radius: 6px; }
 .dl-stats {
   flex-wrap: wrap;
   display: flex;
@@ -451,3 +448,6 @@
 .dl-failure-list { max-height: 60vh; overflow-y: auto; overflow-wrap: anywhere; }
 .dl-failure-list section { padding: 10px 0; border-top: 1px solid var(--color-border); }
 .dl-failure-list section div { font-size: 13px; margin-top: 6px; color: var(--color-text-dim); }
+
+.dl-stats button {font:inherit;border:none;cursor:pointer;background:transparent;color:inherit;padding:2px 0}
+.dl-stats button:hover,.dl-stats button[aria-pressed=true] {color:var(--color-accent);text-decoration:underline;text-underline-offset:4px}

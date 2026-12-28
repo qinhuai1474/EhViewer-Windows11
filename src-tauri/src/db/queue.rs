@@ -28,20 +28,6 @@ impl Db {
             |r| r.get(0),
         )
     }
-    pub fn save_order(&self, queue: &std::collections::VecDeque<u64>) -> Result<()> {
-        let mut c = self.conn.lock().unwrap();
-        let tx = c.transaction()?;
-        for (i, id) in queue.iter().enumerate() {
-            if tx.execute(
-                "UPDATE downloads SET position=?2 WHERE gid=?1 AND state=1",
-                params![id, i + 1],
-            )? != 1
-            {
-                return Err(rusqlite::Error::QueryReturnedNoRows);
-            }
-        }
-        tx.commit()
-    }
     pub fn index_active(&self) -> bool {
         self.index_enabled.load(Ordering::Acquire)
     }
@@ -58,11 +44,42 @@ impl Db {
         if !self.current_scan(revision) {
             return Ok(false);
         }
+        if !force
+            && c.query_row("SELECT EXISTS(SELECT 1 FROM history_migration)", [], |r| {
+                r.get::<_, bool>(0)
+            })?
+        {
+            return Ok(false);
+        }
         if force {
             c.execute("DELETE FROM history_migration", [])?;
         }
         c.execute("INSERT OR IGNORE INTO downloaded_history SELECT gid,title,'',total,NULL,0 FROM downloads WHERE state=3",[])?;
         Ok(true)
+    }
+    pub fn index_stats(&self) -> Result<(u64, u64)> {
+        let c = self.conn.lock().unwrap();
+        c.query_row("SELECT count(*),coalesce(sum(length(cast(title as blob))+length(cast(folder as blob))+24),0) FROM downloaded_history",[],|r|Ok((r.get(0)?,r.get(1)?)))
+    }
+    pub fn replace_index(
+        &self,
+        revision: u64,
+        rows: Option<Vec<(u64, std::path::PathBuf, i32)>>,
+    ) -> Result<()> {
+        let mut c = self.conn.lock().unwrap();
+        if self.index_revision.load(Ordering::Acquire) != revision {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM downloaded_history", [])?;
+        if let Some(rows) = rows {
+            tx.execute("INSERT INTO downloaded_history SELECT gid,title,'',total,NULL,0 FROM downloads WHERE state=3",[])?;
+            for (gid, path, pages) in rows {
+                tx.execute("INSERT INTO downloaded_history VALUES(?1,?2,?3,?4,NULL,0) ON CONFLICT(gid) DO UPDATE SET folder=excluded.folder",params![gid,path.file_name().unwrap_or_default().to_string_lossy(),relative(&path),pages])?;
+            }
+        }
+        tx.execute("INSERT OR IGNORE INTO history_migration VALUES(1)", [])?;
+        tx.commit()
     }
     pub fn finish_download(&self, gid: u64) -> Result<()> {
         let mut c = self.conn.lock().unwrap();
@@ -127,10 +144,13 @@ impl Db {
         }
         tx.commit()
     }
-    pub fn rename_index_path(&self,gid:u64,from:&Path,to:&Path)->Result<()> {
-        let c=self.conn.lock().unwrap();
-        if self.index_active(){
-            c.execute("UPDATE downloaded_history SET folder=?3 WHERE gid=?1 AND folder=?2", params![gid,relative(from),relative(to)])?;
+    pub fn rename_index_path(&self, gid: u64, from: &Path, to: &Path) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        if self.index_active() {
+            c.execute(
+                "UPDATE downloaded_history SET folder=?3 WHERE gid=?1 AND folder=?2",
+                params![gid, relative(from), relative(to)],
+            )?;
         }
         Ok(())
     }
@@ -165,9 +185,8 @@ fn persisted_order_rounds_and_history() {
     assert!(db.history_imported().unwrap());
     assert_eq!(db.history_hits(vec![22, 7]).unwrap(), [22]);
     assert_eq!(ids(), [9, 2, 7]);
-    db.save_order(&[7, 9, 2].into()).unwrap();
     db.retry_at_tail(9, 3, 4).unwrap();
-    assert_eq!(ids(), [7, 2, 9]);
+    assert_eq!(ids(), [2, 7, 9]);
     assert_eq!(db.rounds(9).unwrap(), 4);
     db.finish_download(9).unwrap();
     db.renamed(9, Path::new("root/label/title")).unwrap();
@@ -184,7 +203,6 @@ fn restart_retains_running_first_and_retry_count() {
         db.conn.lock().unwrap().execute_batch("INSERT INTO downloads(gid,token,total,state) VALUES(3,'',5,1),(8,'',5,1),(9,'',5,1)").unwrap();
         db.retry_at_tail(9, 4, 3).unwrap();
         db.begin_task(9, "", 5).unwrap();
-        db.save_order(&[8, 3].into()).unwrap();
     }
     {
         let db = Db::open(&path).unwrap();
@@ -195,7 +213,7 @@ fn restart_retains_running_first_and_retry_count() {
                 .iter()
                 .map(|r| r.gid)
                 .collect::<Vec<_>>(),
-            [9, 8, 3]
+            [9, 3, 8]
         );
         assert_eq!(db.rounds(9).unwrap(), 3);
     }
@@ -222,4 +240,37 @@ fn disabling_hides_retains_and_stops_indexing() {
     assert!(db.seed_index(on, true).unwrap());
     assert_eq!(db.history_hits(vec![1, 2, 3]).unwrap(), [1, 2]);
     assert!(!db.history_imported().unwrap());
+}
+
+#[test]
+fn maintain_index_preserves_tasks() {
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO downloads(gid,token,total,state) VALUES(8,'',4,3)",
+            [],
+        )
+        .unwrap();
+    db.replace_index(0, Some(vec![(9, "a/b".into(), 5)]))
+        .unwrap();
+    assert_eq!(db.index_stats().unwrap().0, 2);
+    db.replace_index(0, None).unwrap();
+    assert!(!db.seed_index(0, false).unwrap());
+    assert_eq!(db.index_stats().unwrap(), (0, 0));
+    assert!(db.get_download(8).unwrap().is_some());
+}
+
+#[test]
+fn active_then_fifo_then_inactive() {
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    db.conn.lock().unwrap().execute_batch("INSERT INTO downloads(gid,token,total,state) VALUES(1,'',4,1),(2,'',4,2),(3,'',4,3),(4,'',4,4),(5,'',4,5),(6,'',4,1)").unwrap();
+    let items = db.list_downloads().unwrap();
+    assert_eq!(
+        items.iter().map(|r| (r.gid, r.state)).collect::<Vec<_>>(),
+        [(2, 2), (1, 1), (6, 1), (3, 3), (4, 4), (5, 5)]
+    );
+    db.retry_at_tail(2, 2, 1).unwrap();
+    assert_eq!(db.list_downloads().unwrap()[2].gid, 2);
 }

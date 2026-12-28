@@ -223,11 +223,6 @@ async fn download_relabel(app: tauri::AppHandle, gid: u64, label: String) -> Res
 }
 
 #[tauri::command]
-async fn download_order(app:tauri::AppHandle,gid:u64,action:String,target:Option<u64>)->Result<(),String>{
-    app.state::<Arc<DownloadManager>>().reorder(gid,&action,target).await
-}
-
-#[tauri::command]
 fn download_bytes()->u64{
     client::client::TRANSFERRED.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -250,12 +245,26 @@ async fn download_list(app: tauri::AppHandle) -> Result<Vec<db::DownloadDto>, St
 #[tauri::command]
 async fn rename_download_dirs(
     app: tauri::AppHandle,
-    preview: bool,
+    preview: bool, selected: Option<Vec<usize>>,
 ) -> Result<download::naming::RenameReport, String> {
     let m = app.state::<Arc<DownloadManager>>();
-    m.rename_dirs(preview).await
+    m.rename_dirs(preview,selected).await
 }
 
+
+#[tauri::command]
+async fn manage_index(app:tauri::AppHandle,action:String)->Result<(u64,u64),String>{
+    let manager=app.state::<Arc<DownloadManager>>().inner().clone();
+    tokio::task::spawn_blocking(move||manager.manage_index(&action)).await.map_err(|_|"索引操作失败")?
+}
+
+#[tauri::command]
+fn open_scan_folder(app:tauri::AppHandle,path:String)->Result<(),String>{
+    let dir=if path.trim().is_empty(){ DownloadManager::root_for(&app.state::<AppState>().settings.lock().unwrap()) }else{std::path::PathBuf::from(path.trim())};
+    if !dir.is_absolute() || !dir.is_dir(){return Err("目录不存在或不可访问".into())}
+    std::process::Command::new("explorer.exe").arg(dir).spawn().map_err(|_|"无法打开目录")?;
+    Ok(())
+}
 
 // ----- settings commands -----
 
@@ -756,10 +765,11 @@ pub fn run() {
             download_delete,
             download_relabel,
             download_list,
-            download_order,
             download_bytes,
             downloaded_history,
             rename_download_dirs,
+            manage_index,
+            open_scan_folder,
             settings_get,
             settings_set,
             cookie_save,

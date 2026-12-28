@@ -149,6 +149,21 @@ impl DownloadManager {
         });
     }
 
+    pub fn manage_index(&self,action:&str)->Result<(u64,u64),String>{
+        if action!="stats" {
+            let root=self.download_root();
+            let revision=self.db.configure_index(self.settings.lock().unwrap().download_index_enabled);
+            let rows=match action {
+                "clear"=>None,
+                "rebuild" if self.db.index_active()=>Some(history::collect(&root,||self.db.current_scan(revision)).map_err(|_|"扫描未完成，原索引已保留")?),
+                _=>return Err("请先开启索引".into())
+            };
+            self.db.replace_index(revision,rows).map_err(|_|"索引更新失败")?;
+            self.emit_changed();
+        }
+        self.db.index_stats().map_err(|_|"读取索引失败".into())
+    }
+
     pub fn refresh_index(self: &Arc<Self>, force: bool) {
         let settings = self.settings.lock().unwrap();
         let revision = self.db.configure_index(settings.download_index_enabled);
@@ -340,7 +355,7 @@ impl DownloadManager {
         Ok(archived)
     }
 
-    pub async fn rename_dirs(&self, preview: bool) -> Result<naming::RenameReport, String> {
+    pub async fn rename_dirs(&self, preview: bool, selected: Option<Vec<usize>>) -> Result<naming::RenameReport, String> {
         let _serial = self.rename_lock.lock().await;
         let settings = self.settings.lock().unwrap().clone();
         let db = self.db.clone();
@@ -355,7 +370,14 @@ impl DownloadManager {
             return Err("目录或任务已变化，请重新扫描预览".into());
         }
         let mut report = plan.report;
+        let selected = selected.map(|rows|rows.into_iter().collect::<HashSet<_>>());
         for action in plan.moves {
+            if selected.as_ref().is_some_and(|rows| !rows.contains(&action.row)) {
+                report.renamed -= 1;
+                report.skipped += 1;
+                report.entries[action.row].status = "skipped".into();
+                continue;
+            }
             let state = self.state.lock().await;
             action.apply(&self.db, state.running, &mut report);
         }
@@ -507,24 +529,6 @@ impl DownloadManager {
             let _ = info.write(&dir.join(SPIDER_INFO_FILENAME));
         }
         result
-    }
-
-    pub async fn reorder(&self,gid:u64,action:&str,target:Option<u64>)->Result<(),String>{
-        let mut st=self.state.lock().await;
-        let mut next=st.queue.clone();
-        let i=next.iter().position(|v|*v==gid).ok_or("仅能调整等待任务")?;
-        let j=match action {
-            "first"=>0,"last"=>next.len()-1,"up"=>i.saturating_sub(1),"down"=>(i+1).min(next.len()-1),
-            "move"=>next.iter().position(|v|Some(*v)==target).ok_or("目标任务已变化")?,
-            _=>return Err("无效操作".into())
-        };
-        next.remove(i);
-        next.insert(j,gid);
-        self.db.save_order(&next).map_err(|_|"队列保存失败")?;
-        st.queue=next;
-        drop(st);
-        self.emit_changed();
-        Ok(())
     }
 
     async fn restore(&self) {

@@ -18,6 +18,9 @@ $env:CARGO_ENCODED_RUSTFLAGS = $rustFlags -join $flagSeparator
 
 Push-Location $repoRoot
 try {
+    $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+    if ($version -notmatch '^\d+\.\d+\.\d+$' -or (Get-Content src-tauri/tauri.conf.json -Encoding UTF8 -Raw | ConvertFrom-Json).version -ne $version -or
+        (Get-Content src-tauri/Cargo.toml | Select-String '^version =' | Select-Object -First 1).Line -ne ('version = "' + $version + '"')) { throw 'Version mismatch' }
     & pnpm tauri build
     if ($LASTEXITCODE -ne 0) {
         throw "pnpm tauri build failed with exit code $LASTEXITCODE"
@@ -55,6 +58,20 @@ try {
         }
     }
 
+    if (!$setup -or $setup.Name -notlike "*_${version}_x64-setup.exe") { throw 'Missing versioned installer' }
+    $base = "EhViewer-Windows11-$version-x64"
+    New-Item -ItemType Directory -Force -Path release | Out-Null
+    Copy-Item -LiteralPath $exe -Destination "release/$base.exe" -Force -ErrorAction Stop
+    Copy-Item -LiteralPath $setup.FullName -Destination "release/$base-setup.exe" -Force -ErrorAction Stop
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $lines = foreach ($name in "$base.exe","$base-setup.exe") {
+            $bytes = [System.IO.File]::ReadAllBytes((Join-Path $repoRoot "release/$name"))
+            $digest = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace("-", "")
+            "$digest  $name"
+        }
+    } finally { $sha.Dispose() }
+    Set-Content -LiteralPath release/SHA256SUMS.txt -Encoding ASCII -Value $lines
     Write-Host "Sanitized release executable: $exe"
     if ($setup) {
         Write-Host "NSIS installer: $($setup.FullName)"

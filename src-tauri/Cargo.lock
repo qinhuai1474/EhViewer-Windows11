@@ -988,7 +988,7 @@ checksum = "b2972feb8dffe7bc8c5463b1dacda1b0dfbed3710e50f977d965429692d74cd8"
 
 [[package]]
 name = "ehviewer-windows11"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

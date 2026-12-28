@@ -10,6 +10,15 @@ pub(super) fn migrate(
     if !db.seed_index(revision, force)? || db.history_imported()? {
         return Ok(());
     }
+    let rows = collect(root, || db.current_scan(revision))?;
+    db.import_history(revision, &rows, true)?;
+    Ok(())
+}
+
+pub(super) fn collect(
+    root: &Path,
+    active: impl Fn() -> bool,
+) -> std::io::Result<Vec<(u64, std::path::PathBuf, i32)>> {
     let mut batch = Vec::new();
     for label in std::fs::read_dir(root)? {
         let label = label?;
@@ -17,8 +26,8 @@ pub(super) fn migrate(
             continue;
         }
         for gallery in std::fs::read_dir(label.path())? {
-            if !db.current_scan(revision) {
-                return Ok(());
+            if !active() {
+                return Err(std::io::ErrorKind::Interrupted.into());
             }
             let gallery = gallery?;
             if !gallery.file_type()?.is_dir() {
@@ -37,12 +46,7 @@ pub(super) fn migrate(
                     batch.push((info.gid, path, info.pages));
                 }
             }
-            if batch.len() >= 256 {
-                db.import_history(revision, &batch, false)?;
-                batch.clear();
-            }
         }
     }
-    db.import_history(revision, &batch, true)?;
-    Ok(())
+    Ok(batch)
 }

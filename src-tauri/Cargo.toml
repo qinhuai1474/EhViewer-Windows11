@@ -1,6 +1,6 @@
 [package]
 name = "ehviewer-windows11"
-version = "0.1.0"
+version = "0.2.4"
 description = "EhViewer for Windows 11 (Tauri)"
 authors = ["EhViewer for Windows 11 contributors"]
 edition = "2021"
