@@ -11,11 +11,17 @@ Never commit or publish:
 - `settings.json`, SQLite databases, exported `ehviewer-backup-*.json` files
 - E-Hentai / ExHentai cookies, H@H client IPs or passkeys
 - proxy URLs containing credentials, private keys, API keys or tokens
-- `docs/skill-handoff.md`, `release/`, `src-tauri/target/` or a raw workspace ZIP
+- `docs/skill-handoff.md`, build directories or a raw workspace ZIP
+
+Keep `release/` out of Git. For a GitHub Release, upload only the versioned EXE, installer and matching `SHA256SUMS.txt`. Exclude old or running copies.
 
 Portable exports omit session cookies, H@H credentials, local paths, proxy and host overrides, custom DoH URLs, download records and reading progress. Other preferences may still be personal. Review them before sharing.
 
 Redact proxy addresses, credentials, private IPs, local paths and gallery links before sharing diagnostic screenshots.
+
+## Local gallery data
+
+The download index can retain gallery titles and relative folder names after queue removal. Disabling indexing hides reminders but keeps existing records. Clearing the index leaves downloads and images intact. Review rename selections before confirming. Filters can hide selected rows.
 
 ## Splitting galleries
 
