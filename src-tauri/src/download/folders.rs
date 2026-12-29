@@ -66,9 +66,10 @@ pub(super) fn remove(db: &Db, root: &Path, gid: u64, erase: bool) -> Result<(), 
                 {
                     return Err("目录与下载记录不符，已保留记录".into());
                 }
-                fs::remove_dir_all(path)
+                fs::remove_dir_all(&path)
                     .map_err(|_| "文件未能全部删除，已保留记录，请检查文件占用后重试")?;
             }
+            return db.removed_folder(gid, &path, true).map_err(|_| "移除下载记录失败".into());
         }
     }
     db.delete_download(gid)

@@ -76,3 +76,23 @@ function computeLastPages(countText: string): { pages: number; approx: boolean }
   const approx = /\babout\b|\+|~/.test(countText);
   return { pages: Math.max(1, Math.ceil(count / PAGE_SIZE)), approx };
 }
+
+// Downloads and previews have exact page counts and no server cursor.
+export function PageButtons({ page, pages, onPage, loading = false }: {
+  page: number;
+  pages: number;
+  onPage: (page: number) => void;
+  loading?: boolean;
+}) {
+  const first = loading || page <= 0;
+  const last = loading || page >= pages - 1;
+  return (
+    <div className="pagination-buttons">
+      <button disabled={first} onClick={() => onPage(0)} title="首页">«</button>
+      <button disabled={first} onClick={() => onPage(page - 1)} title="上一页">‹</button>
+      <span className="pagination-pos" aria-live="polite">第 {page + 1} / {pages} 页</span>
+      <button disabled={last} onClick={() => onPage(page + 1)} title="下一页">›</button>
+      <button disabled={last} onClick={() => onPage(pages - 1)} title="末页">»</button>
+    </div>
+  );
+}

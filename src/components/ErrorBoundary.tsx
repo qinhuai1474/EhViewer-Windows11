@@ -30,8 +30,8 @@ export class ErrorBoundary extends Component<Props, State> {
           style={{
             padding: 24,
             fontFamily: "system-ui, sans-serif",
-            color: "#eee",
-            background: "#1b1d22",
+            color: "var(--fg-default)",
+            background: "var(--bg-canvas)",
             minHeight: "100vh",
             boxSizing: "border-box",
           }}

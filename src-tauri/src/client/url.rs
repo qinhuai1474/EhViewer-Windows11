@@ -165,7 +165,11 @@ pub fn host(site: u8) -> String {
 }
 
 pub fn api_url(site: u8) -> String {
-    format!("{}api.php", host(site))
+    if site == SITE_E {
+        "https://api.e-hentai.org/api.php".into()
+    } else {
+        format!("{}api.php", host(site))
+    }
 }
 
 pub fn home_url(site: u8) -> String {
@@ -174,10 +178,6 @@ pub fn home_url(site: u8) -> String {
 
 pub fn popular_url(site: u8) -> String {
     format!("https://{}/popular", domain(site))
-}
-
-pub fn uconfig_url(site: u8) -> String {
-    format!("{}uconfig.php", host(site))
 }
 
 /// Gallery detail URL, e.g. `https://e-hentai.org/g/<gid>/<token>/[?p=<index>][&hc=1]`.

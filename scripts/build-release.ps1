@@ -1,4 +1,4 @@
-param()
+param([ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$Variant)
 
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -60,18 +60,19 @@ try {
 
     if (!$setup -or $setup.Name -notlike "*_${version}_x64-setup.exe") { throw 'Missing versioned installer' }
     $base = "EhViewer-Windows11-$version-x64"
-    New-Item -ItemType Directory -Force -Path release | Out-Null
-    Copy-Item -LiteralPath $exe -Destination "release/$base.exe" -Force -ErrorAction Stop
-    Copy-Item -LiteralPath $setup.FullName -Destination "release/$base-setup.exe" -Force -ErrorAction Stop
+    $outputDir = if ($Variant) { Join-Path "release" $Variant } else { "release" }
+    New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
+    Copy-Item -LiteralPath $exe -Destination "$outputDir/$base.exe" -Force -ErrorAction Stop
+    Copy-Item -LiteralPath $setup.FullName -Destination "$outputDir/$base-setup.exe" -Force -ErrorAction Stop
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
         $lines = foreach ($name in "$base.exe","$base-setup.exe") {
-            $bytes = [System.IO.File]::ReadAllBytes((Join-Path $repoRoot "release/$name"))
+            $bytes = [System.IO.File]::ReadAllBytes((Join-Path $repoRoot "$outputDir/$name"))
             $digest = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace("-", "")
             "$digest  $name"
         }
     } finally { $sha.Dispose() }
-    Set-Content -LiteralPath release/SHA256SUMS.txt -Encoding ASCII -Value $lines
+    Set-Content -LiteralPath "$outputDir/SHA256SUMS.txt" -Encoding ASCII -Value $lines
     Write-Host "Sanitized release executable: $exe"
     if ($setup) {
         Write-Host "NSIS installer: $($setup.FullName)"

@@ -53,7 +53,8 @@ impl EhError {
 
     pub fn restriction(&self) -> Option<&'static str> {
         match self {
-            Self::Denied(_) => Some("访问被拒绝"),
+            Self::Denied(401) => Some("登录失效，请重新登录"),
+            Self::Denied(_) => Some("访问被拒绝，请检查站点权限"),
             Self::Limited => Some("请求过于频繁"),
             Self::Banned(_) | Self::Cooling => Some("站点暂时限制访问"),
             Self::BandwidthExceeded => Some("流量额度已用尽"),
@@ -85,7 +86,10 @@ impl EhError {
                 || lower.contains("you have exceeded your image viewing limits"))
         {
             Some(Self::BandwidthExceeded)
-        } else if body.contains("Offensive Content") || body.contains("has been removed") {
+        } else if short && (lower.contains("this gallery has been removed")
+            || lower.contains("this image belongs to is not available")
+            || lower.contains("the artist has requested that this gallery be pining")
+            || lower.contains("<title>offensive content")) {
             Some(Self::GalleryNotFound)
         } else {
             None

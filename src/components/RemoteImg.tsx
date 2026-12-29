@@ -70,9 +70,9 @@ function fallbackStyle(style?: CSSProperties): CSSProperties {
     padding: 8,
     boxSizing: "border-box",
     background: "transparent",
-    border: "1px dashed rgba(128,128,128,.5)",
+    border: "1px dashed var(--border-default)",
     borderRadius: 6,
-    color: "var(--text-secondary, #9aa0a6)",
+    color: "var(--fg-muted)",
     fontSize: 12,
     cursor: "pointer",
     ...style,
@@ -90,7 +90,7 @@ export function RemoteImg({ url, alt, className, style, loading, onLoad }: Remot
         className={className}
         style={fallbackStyle(style)}
         title={error}
-        onClick={retry}
+        onClick={e => { e.stopPropagation(); retry(); }}
         role="button"
       >
         加载失败 · 重试
@@ -98,7 +98,7 @@ export function RemoteImg({ url, alt, className, style, loading, onLoad }: Remot
     );
   }
   if (!src) {
-    return <div ref={observe} className={className} style={style ?? { minHeight: 48 }} aria-label={alt ?? "加载中"} />;
+    return <div ref={observe} className={`remote-pending ${className ?? ""}`} style={style} aria-label={alt || "加载中"} />;
   }
   return <img ref={observe} src={src} alt={alt ?? ""} className={className} style={style} loading={loading} onLoad={onLoad} />;
 }

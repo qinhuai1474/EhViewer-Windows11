@@ -64,6 +64,15 @@ fn separate_galleries_rotate_five_times_then_stop() {
 }
 
 #[test]
+fn unavailable_skips_queue_retries_without_pausing_siblings() {
+    let (db, mut st) = setup();
+    st.settle(&db, 1, QueenResult::Unavailable { complete: 9 }, 5).unwrap();
+    assert_eq!(st.queue, VecDeque::from([2]));
+    let rec = db.get_download(1).unwrap().unwrap();
+    assert_eq!((rec.state, rec.complete), (DownloadState::Failed.as_i32(), 9));
+}
+
+#[test]
 fn successful_retry_clears_counter() {
     let (db, mut st) = setup();
     st.settle(&db, 1, failed(), 2).unwrap();
@@ -81,10 +90,7 @@ fn zero_queue_retries_stops_until_explicit_resume() {
     let record = db.get_download(1).unwrap().unwrap();
     assert_eq!(record.complete, 9);
     assert_eq!(record.state, DownloadState::Failed.as_i32());
-    assert!(!should_restore(DownloadState::Failed));
-    assert!(!should_restore(DownloadState::Paused));
-    assert!(should_restore(DownloadState::Wait));
-    assert!(should_restore(DownloadState::Download));
+    assert!(!db.restore_candidates().unwrap().iter().any(|&(gid, _)| gid == 1));
     db.resume_download(1).unwrap();
     assert_eq!(db.get_download(1).unwrap().unwrap().state, DownloadState::Wait.as_i32());
 }

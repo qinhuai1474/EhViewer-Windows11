@@ -55,10 +55,9 @@ export interface DownloadItem {
   token: string;
   title: string;
   label: string;
-  state: string;
+  state: DownloadState;
   total: number;
   complete: number;
-  dir: string;
   url: string;
   thumb: string;
 }

@@ -9,10 +9,9 @@ async fn run() {
     use ehviewer_windows11_lib::client::{client, engine, parser};
     use ehviewer_windows11_lib::client::list_url::{ListQuery, MODE_NORMAL, MODE_WHATS_HOT};
 
+    engine::apply_settings(&Default::default());
     for (name, mode) in [("homepage", MODE_NORMAL), ("popular", MODE_WHATS_HOT)] {
         let url = ListQuery { mode, site: 0, ..Default::default() }.build();
-        // Ensure uconfig cookie is applied (engine does this; replicate for raw fetch).
-        engine::apply_uconfig();
         match client::get_text(&url, None).await {
             Ok(body) => {
                 println!("\n[{name}] len={}", body.len());

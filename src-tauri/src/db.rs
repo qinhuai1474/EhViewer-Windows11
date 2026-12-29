@@ -50,6 +50,24 @@ pub struct DownloadRecord {
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DownloadRow {
+    pub failures: Vec<PageFailure>,
+    pub gid: u64,
+    pub token: String,
+    pub title: String,
+    pub label: String,
+    pub thumb: String,
+    pub state: &'static str,
+    pub total: u32,
+    pub complete: u32,
+    pub url: String,
+}
+
+const DOWNLOAD_ORDER: &str = "ORDER BY CASE state WHEN 2 THEN 0 WHEN 1 THEN 1 ELSE 2 END, CASE WHEN state=1 THEN position ELSE 0 END,gid";
+
+// Full metadata and local paths are needed for backup only.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DownloadDto {
     pub failures: Vec<PageFailure>,
     pub gid: u64,
@@ -258,11 +276,48 @@ impl Db {
         Ok(())
     }
 
+    pub fn queued_gallery_ids(&self) -> rusqlite::Result<Vec<u64>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT gid FROM downloads WHERE state != ?1")?;
+        let rows = stmt.query_map([DownloadState::Finish.as_i32()], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    pub(crate) fn migration_paths(&self) -> rusqlite::Result<Vec<(u64, String, String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!("SELECT gid,title,label,dir FROM downloads {DOWNLOAD_ORDER}"))?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        rows.collect()
+    }
+
+    pub(crate) fn restore_candidates(&self) -> rusqlite::Result<Vec<(u64, i32)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT gid,state FROM downloads WHERE total>0 AND state IN (?1,?2) {DOWNLOAD_ORDER}"
+        ))?;
+        let rows = stmt.query_map([DownloadState::Wait.as_i32(), DownloadState::Download.as_i32()],
+            |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    }
+
+    pub(crate) fn archive_candidates(&self) -> rusqlite::Result<Vec<u64>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT gid,label FROM downloads WHERE state=?1 ORDER BY gid")?;
+        let mut rows = stmt.query([DownloadState::Finish.as_i32()])?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next()? {
+            if row.get::<_, String>(1)?.trim().is_empty() {
+                ids.push(row.get(0)?);
+            }
+        }
+        Ok(ids)
+    }
+
     pub fn list_downloads(&self) -> rusqlite::Result<Vec<DownloadRecord>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT gid,token,title,label,artist,language,circle,state,total,complete,dir,url,thumb,artist_from_tag FROM downloads ORDER BY CASE state WHEN 2 THEN 0 WHEN 1 THEN 1 ELSE 2 END, CASE WHEN state=1 THEN position ELSE 0 END,gid",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT gid,token,title,label,artist,language,circle,state,total,complete,dir,url,thumb,artist_from_tag FROM downloads {DOWNLOAD_ORDER}"
+        ))?;
         let rows = stmt
             .query_map([], map_record)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -286,29 +341,11 @@ impl Db {
         Ok(())
     }
 
-    pub fn set_download_total(&self, gid: u64, total: u32) -> rusqlite::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE downloads SET total=?2 WHERE gid=?1",
-            rusqlite::params![gid, total],
-        )?;
-        Ok(())
-    }
-
     pub fn set_download_progress(&self, gid: u64, complete: u32) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE downloads SET complete=?2 WHERE gid=?1",
             rusqlite::params![gid, complete],
-        )?;
-        Ok(())
-    }
-
-    pub fn set_download_dir(&self, gid: u64, dir: &str) -> rusqlite::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE downloads SET dir=?2 WHERE gid=?1",
-            rusqlite::params![gid, dir],
         )?;
         Ok(())
     }
@@ -326,12 +363,6 @@ impl Db {
              ON CONFLICT(gid) DO UPDATE SET page=excluded.page, updated=excluded.updated",
             rusqlite::params![gid, page],
         )?;
-        Ok(())
-    }
-
-    pub fn clear_downloads(&self) -> rusqlite::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM downloads", [])?;
         Ok(())
     }
 
@@ -394,6 +425,22 @@ pub struct PageFailure {
 }
 
 impl Db {
+    pub(crate) fn reconcile_failures(&self, gid: u64, pages: &std::collections::HashSet<u32>) -> rusqlite::Result<()> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        {
+            let mut query = tx.prepare("SELECT page FROM download_failures WHERE gid=?1")?;
+            let repaired = query.query_map([gid], |row| row.get::<_, u32>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for page in repaired {
+                if page > 0 && pages.contains(&(page - 1)) {
+                    tx.execute("DELETE FROM download_failures WHERE gid=?1 AND page=?2", rusqlite::params![gid,page])?;
+                }
+            }
+        }
+        tx.commit()
+    }
+
     pub fn report_page(&self, gid: u64, page: u32, failure: Option<(&'static str, u32)>) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap();
         if let Some((reason, retries)) = failure {
@@ -407,8 +454,7 @@ impl Db {
         Ok(())
     }
 
-    pub fn download_dtos(&self) -> rusqlite::Result<Vec<DownloadDto>> {
-        let items = self.list_downloads()?;
+    pub fn download_dtos(&self) -> rusqlite::Result<Vec<DownloadRow>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT gid,page,reason,retries FROM download_failures ORDER BY gid,page")?;
         let mut failures = std::collections::HashMap::<u64,Vec<PageFailure>>::new();
@@ -418,12 +464,45 @@ impl Db {
                 page: row.get(1)?, reason: row.get(2)?, retries: row.get(3)?,
             });
         }
-        Ok(items.iter().map(|item| {
-            let mut dto = DownloadDto::from(item);
-            dto.failures = failures.remove(&item.gid).unwrap_or_default();
-            dto
-        }).collect())
+        let mut items = conn.prepare(&format!(
+            "SELECT gid,token,title,label,thumb,state,total,complete,url FROM downloads {DOWNLOAD_ORDER}"
+        ))?;
+        let results = items.query_map([], |row| {
+            let gid = row.get(0)?;
+            Ok(DownloadRow {
+                gid, token: row.get(1)?, title: row.get(2)?, label: row.get(3)?,
+                thumb: row.get(4)?, state: DownloadState::from_i32(row.get(5)?).as_str(),
+                total: row.get(6)?, complete: row.get(7)?, url: row.get(8)?,
+                failures: failures.remove(&gid).unwrap_or_default(),
+            })
+        })?;
+        results.collect()
     }
+}
+
+#[test]
+fn gallery_markers_exclude_only_finished_tasks() {
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    assert!(db.queued_gallery_ids().unwrap().is_empty());
+    for state in 0..=5 {
+        db.conn.lock().unwrap().execute("INSERT INTO downloads(gid,token,state) VALUES(?1,'test',?1)", [state]).unwrap();
+    }
+    let mut ids = db.queued_gallery_ids().unwrap();
+    ids.sort_unstable();
+    assert_eq!(ids, [0, 1, 2, 4, 5]);
+    let full = db.list_downloads().unwrap();
+    let rows = db.download_dtos().unwrap();
+    assert_eq!(rows.len(), full.len());
+    for (row, rec) in rows.iter().zip(full.iter()) {
+        let ui = serde_json::to_value(row).unwrap();
+        let backup = serde_json::to_value(DownloadDto::from(rec)).unwrap();
+        assert!(ui.get("dir").is_none() && backup.get("dir").is_some());
+        for (key, value) in ui.as_object().unwrap() {
+            assert_eq!(value, &backup[key]);
+        }
+    }
+    db.finish_download(2).unwrap();
+    assert!(!db.queued_gallery_ids().unwrap().contains(&2));
 }
 
 #[test]
@@ -434,8 +513,9 @@ fn retry_preserves_progress_and_clears_only_repaired_pages() {
     db.report_page(7, 3, Some(("图片格式无效", 2))).unwrap();
     db.resume_download(7).unwrap();
     let item = db.download_dtos().unwrap().remove(0);
-    assert_eq!((item.state.as_str(),item.complete,item.failures[0].page), ("wait",98,3));
-    db.report_page(7,3,None).unwrap();
+    assert_eq!((item.state,item.complete,item.failures[0].page), ("wait",98,3));
+    db.reconcile_failures(7, &std::collections::HashSet::from([2])).unwrap();
+    assert_eq!(db.download_dtos().unwrap()[0].failures[0].page, 9);
     assert_eq!(db.download_dtos().unwrap()[0].failures.len(),1);
     db.delete_download(7).unwrap();
     db.report_page(7,9,Some(("连接超时", 3))).unwrap();
@@ -485,4 +565,17 @@ fn failed_finish_rolls_back_progress_state_and_errors() {
     let rec = db.get_download(7).unwrap().unwrap();
     assert_eq!((rec.complete,rec.state),(98,1));
     assert_eq!(db.download_dtos().unwrap()[0].failures.len(),1);
+}
+
+#[test]
+fn startup_queries_match_queue_and_archive_rules() {
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    db.conn.lock().unwrap().execute_batch("INSERT INTO downloads(gid,token,state,total,position,label)
+        VALUES(3,'x',1,4,1,''),(2,'x',2,3,7,''),(1,'x',1,5,9,''),(4,'x',1,0,0,''),
+        (5,'x',3,2,0,'　'),(6,'x',3,2,0,'saved'),(7,'x',4,3,0,''),(8,'x',5,4,0,'')").unwrap();
+    assert_eq!(db.restore_candidates().unwrap(), [(2,2),(3,1),(1,1)]);
+    assert_eq!(db.archive_candidates().unwrap(), [5]);
+    let paths: Vec<_> = db.list_downloads().unwrap().into_iter()
+        .map(|r| (r.gid, r.title, r.label, r.dir)).collect();
+    assert_eq!(db.migration_paths().unwrap(), paths);
 }

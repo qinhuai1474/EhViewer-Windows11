@@ -23,7 +23,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{Mutex as TokioMutex, Notify};
 
-use crate::db::{Db, DownloadDto, DownloadRecord, DownloadState};
+use crate::db::{Db, DownloadRow, DownloadRecord, DownloadState};
 use crate::settings::Settings;
 
 use queen::{ImageFetcher, NetworkImageFetcher, QueenResult, SpiderQueen};
@@ -84,7 +84,7 @@ impl AsyncState {
         -> rusqlite::Result<bool> {
         let cancelled = self.cancels.get(&gid).is_some_and(|c| c.load(Ordering::Relaxed));
         let complete = match result {
-            QueenResult::DiskFull { complete } | QueenResult::Done { complete } | QueenResult::SetupFailed { complete } | QueenResult::Failed { complete, .. }
+            QueenResult::Unavailable { complete } | QueenResult::DiskFull { complete } | QueenResult::Done { complete } | QueenResult::SetupFailed { complete } | QueenResult::Failed { complete, .. }
             | QueenResult::Cancelled { complete } | QueenResult::Restricted { complete, .. } => complete,
         };
         let used = self.retries.get(&gid).copied().unwrap_or(0);
@@ -98,7 +98,7 @@ impl AsyncState {
             }
             QueenResult::SetupFailed { .. } | QueenResult::Failed { .. }
                 if used < max => DownloadState::Wait,
-            QueenResult::SetupFailed { .. } | QueenResult::Failed { .. } => DownloadState::Failed,
+            QueenResult::Unavailable { .. } | QueenResult::SetupFailed { .. } | QueenResult::Failed { .. } => DownloadState::Failed,
             _ => DownloadState::Paused,
         };
         if state == DownloadState::Wait && !cancelled {
@@ -334,7 +334,7 @@ impl DownloadManager {
     }
 
     /// Returns the full download list.
-    pub fn list_downloads(&self) -> Result<Vec<DownloadDto>, String> {
+    pub fn list_downloads(&self) -> Result<Vec<DownloadRow>, String> {
         self.db.download_dtos().map_err(|e| e.to_string())
     }
 
@@ -344,12 +344,12 @@ impl DownloadManager {
         if !self.archive_completed_enabled() {
             return Ok(0);
         }
-        let recs = self.db.list_downloads().map_err(|e| e.to_string())?;
+        let recs = self.db.archive_candidates().map_err(|e| e.to_string())?;
         let mut archived = 0usize;
-        for rec in recs.iter().filter(|r| should_archive_completed(r)) {
-            match self.relabel_download(rec.gid, ARCHIVED_LABEL).await {
+        for gid in recs {
+            match self.relabel_download(gid, ARCHIVED_LABEL).await {
                 Ok(()) => archived += 1,
-                Err(e) => log::warn!("failed to archive download {}: {}", rec.gid, e),
+                Err(e) => log::warn!("failed to archive download {}: {}", gid, e),
             }
         }
         Ok(archived)
@@ -495,6 +495,7 @@ impl DownloadManager {
         let db = self.db.clone();
         let handle = self.handle.clone();
         let reports = db.clone();
+        let scan_db = db.clone();
         let queen = SpiderQueen::new(
             rec.total,
             self.download_threads(),
@@ -504,7 +505,11 @@ impl DownloadManager {
             fetch,
             cancel,
         )
-        .with_previous(rec.complete)
+        .with_previous(rec.complete, move |existing| {
+            if scan_db.reconcile_failures(gid, existing).is_err() {
+                log::warn!("Failed to reconcile page failures");
+            }
+        })
         .with_lookahead(self.settings.lock().unwrap().download_lookahead)
         .with_report(Arc::new(move |page, failure| {
             if reports.report_page(gid, page, failure).is_err() {
@@ -515,7 +520,7 @@ impl DownloadManager {
             if complete < total && db.set_download_progress(gid, complete).is_err() { log::warn!("Progress update failed"); }
             if crate::background::hidden(&handle) { return; }
             // Per-page progress is delivered via the lightweight event only;
-            // the full-list `download-changed` event fires on real state changes
+            // the `download-changed` signal fires on real state changes
             // (start/stop/delete/finish) via `emit_changed`.
             let _ = handle.emit(
                 EV_DOWNLOAD_PROGRESS,
@@ -533,23 +538,18 @@ impl DownloadManager {
 
     async fn restore(&self) {
         { let _guard = self.state.lock().await; self.migrate_flat_dirs().await; }
-        let recs = self.db.list_downloads().unwrap_or_default();
         let mut any = false;
-        for rec in &recs {
-            let st = DownloadState::from_i32(rec.state);
-            if rec.total == 0 {
-                continue;
-            }
-            if !should_restore(st) {
-                continue;
-            }
-            // The worker verifies the actual files once before scheduling any pages.
-            let complete = rec.complete;
+        for (gid, original_state) in self.db.restore_candidates().unwrap_or_default() {
             let mut q = self.state.lock().await;
-            if q.running == Some(rec.gid) || q.queue.contains(&rec.gid)
-                || !matches!(self.db.get_download(rec.gid), Ok(Some(r)) if r.state == rec.state) {
+            if q.running == Some(gid) || q.queue.contains(&gid) {
                 continue;
             }
+            // Recheck after locking; progress or state may have changed since the scan.
+            let Ok(Some(rec)) = self.db.get_download(gid) else { continue };
+            if rec.state != original_state || rec.total == 0 {
+                continue;
+            }
+            let complete = rec.complete;
             let state = if crate::client::cooldown::active().is_some() {
                 DownloadState::Paused
             } else { DownloadState::Wait };
@@ -576,19 +576,19 @@ impl DownloadManager {
     /// so nothing is moved again.
     async fn migrate_flat_dirs(&self) {
         let root = self.download_root();
-        let recs = self.db.list_downloads().unwrap_or_default();
-        for rec in &recs {
-            let target = gallery_download_path(&root, &rec.label, rec.gid, &rec.title);
+        let recs = self.db.migration_paths().unwrap_or_default();
+        for (gid, title, label, dir) in recs {
+            let target = gallery_download_path(&root, &label, gid, &title);
             if target.is_dir() {
                 continue;
             }
-            let old = if rec.dir.is_empty() {
-                root.join(gallery_dir_name(rec.gid, &rec.title))
+            let old = if dir.is_empty() {
+                root.join(gallery_dir_name(gid, &title))
             } else {
-                PathBuf::from(&rec.dir)
+                PathBuf::from(&dir)
             };
             if is_flat_under(&root, &old) && old.is_dir() {
-                relocate_gallery_dir(&self.db, rec.gid, &old, &target);
+                relocate_gallery_dir(&self.db, gid, &old, &target);
             }
         }
     }
@@ -644,15 +644,11 @@ impl DownloadManager {
 
     pub(crate) fn emit_changed(&self) {
         if crate::background::hidden(&self.handle) { return; }
-        let Ok(list) = self.list_downloads() else { return };
-        let _ = self.handle.emit(EV_DOWNLOAD_CHANGED, list);
+        // Only the downloads view needs a full list. Other views fetch IDs or nothing.
+        let _ = self.handle.emit(EV_DOWNLOAD_CHANGED, ());
     }
 }
 
-// Restart must not grant an exhausted or manually paused task another budget.
-fn should_restore(state: DownloadState) -> bool {
-    matches!(state, DownloadState::Wait | DownloadState::Download)
-}
 
 /// True when `path` sits directly under `root` (the old flat layout) rather
 /// than under a label sub-folder.

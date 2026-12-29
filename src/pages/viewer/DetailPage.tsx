@@ -1,8 +1,9 @@
-import { useSite } from "../../lib/Site";
+import { Skeleton } from "../../components/Skeleton";
+import { useSitePreferences } from "../../lib/Site";
 import { galleryUrl } from "../../lib/session";
 import { useEffect, useState } from "react";
 import type { GalleryItem } from "../../types";
-import { downloadList, downloadStart, getGalleryDetail } from "../../lib/api";
+import { hasLocalDownload, downloadStart, getGalleryDetail } from "../../lib/api";
 import { RemoteImg } from "../../components/RemoteImg";
 import "./viewer.css";
 
@@ -14,10 +15,10 @@ interface Props {
 }
 
 export function DetailPage({ item, onBack, onPreviews, onRead }: Props) {
-  const site = useSite();
+  const { site, showJpn, setShowJpn } = useSitePreferences();
   const [detail, setDetail] = useState<import("../../lib/types").GalleryDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [showJpn, setShowJpn] = useState(false);
+  const [savingTitle, setSavingTitle] = useState(false);
   const [hasLocal, setHasLocal] = useState(false);
   const [dlMsg, setDlMsg] = useState<string | null>(null);
 
@@ -25,8 +26,8 @@ export function DetailPage({ item, onBack, onPreviews, onRead }: Props) {
     let alive = true;
     setDlMsg(null);
     setHasLocal(false);
-    downloadList().then(rows => {
-      if (alive) setHasLocal(rows.some(row => row.gid === item.gid && row.complete > 0));
+    hasLocalDownload(item.gid).then(found => {
+      if (alive) setHasLocal(found);
     }).catch(() => undefined);
     getGalleryDetail(site, item.gid, item.token)
       .then((d) => alive && setDetail(d))
@@ -37,7 +38,7 @@ export function DetailPage({ item, onBack, onPreviews, onRead }: Props) {
   }, [site, item.gid]);
 
   const d = detail;
-  const title = showJpn && d?.titleJpn ? d.titleJpn : (d?.title ?? item.title);
+  const title = (showJpn && d?.titleJpn?.trim()) || (d?.title ?? item.title);
 
   // Raw credits are captured before tag translation. List metadata can fill
   // gaps when the detail page does not include the same tags.
@@ -70,14 +71,14 @@ export function DetailPage({ item, onBack, onPreviews, onRead }: Props) {
     <section className="page v-detail">
       <button className="back" onClick={onBack}>← 返回</button>
       {!d && hasLocal && (
-        <button className="primary" onClick={() => onRead(0)}>阅读已下载内容</button>
+        <button className="primary v-read-local" onClick={() => onRead(0)}>阅读已下载内容</button>
       )}
       {error ? (
         <div className="state">
           <p>详情加载失败：{error}</p>
         </div>
       ) : !d ? (
-        <div className="state">加载详情…</div>
+        <Skeleton view="detail" />
       ) : (
         <>
           <div className="v-detail-top">
@@ -87,7 +88,12 @@ export function DetailPage({ item, onBack, onPreviews, onRead }: Props) {
             <div className="v-detail-meta">
               <h1 className="v-title">{title}</h1>
               <label className="v-title-toggle">
-                <input type="checkbox" checked={showJpn} onChange={(e) => setShowJpn(e.currentTarget.checked)} />
+                <input type="checkbox" checked={showJpn} disabled={savingTitle} onChange={(e) => {
+                  setSavingTitle(true);
+                  setShowJpn(e.currentTarget.checked)
+                    .catch(() => setDlMsg("标题偏好保存失败"))
+                    .finally(() => setSavingTitle(false));
+                }} />
                 显示日文标题
               </label>
               <ul className="v-meta-list">
@@ -107,7 +113,7 @@ export function DetailPage({ item, onBack, onPreviews, onRead }: Props) {
                 <button onClick={onPreviews}>预览缩略图</button>
                 <button onClick={onDownload}>下载</button>
               </div>
-              {dlMsg && <p className="v-dim">{dlMsg}</p>}
+              <div className="v-feedback" role="status">{dlMsg}</div>
             </div>
           </div>
 

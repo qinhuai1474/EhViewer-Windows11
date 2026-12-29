@@ -103,16 +103,16 @@ function App() {
 
   return (
     <div className="app">
-      {cooldown && <div role="timer" style={{position:"fixed",bottom:12,left:"50%",transform:"translateX(-50%)",zIndex:9999,background:"#382b20",color:"#fff",padding:"8px 14px",borderRadius:8,pointerEvents:"none"}}>
-        站点暂时封禁 · {cooldown.estimated ? "时长未知，本地暂停" : "剩余"} {cooldown.time} · 下载需手动恢复
-        <button style={{pointerEvents:"auto",marginLeft:10}} disabled={cooldown.checking} onClick={cooldown.recheck}>
+      {cooldown && <div role="timer" className="site-notice">
+        访问受限 · {cooldown.estimated ? "暂停约" : "剩余"} {cooldown.time} · 请手动恢复下载
+        <button disabled={cooldown.checking} onClick={cooldown.recheck}>
           {cooldown.checking ? "检查中…" : "重新检查连接"}
         </button>
         {cooldown.notice && <div role="status">{cooldown.notice}</div>}
         {cooldown.save_failed && " · 保存失败，请勿提前重启"}
       </div>}
-      {(downloadError || (!cooldown && restriction)) && <div role="alert" style={{position:"fixed",top:16,left:"50%",transform:"translateX(-50%)",zIndex:9999,background:"#382b20",color:"#fff",padding:12,borderRadius:8}}>
-        {downloadError || (restriction + "，下载队列已暂停。解除限制后请手动继续。")}
+      {(downloadError || (!cooldown && restriction)) && <div role="alert" className="site-notice">
+        {downloadError || (restriction + "。下载已暂停，恢复访问后请手动继续。")}
         <button onClick={()=>downloadError ? setDownloadError("") : setRestriction("")}>知道了</button>
       </div>}
       <Sidebar route={route} onNavigate={navigate} />

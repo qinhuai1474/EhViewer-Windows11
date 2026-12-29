@@ -1,3 +1,8 @@
+import { Skeleton } from "../components/Skeleton";
+import { watchDownloads } from "../lib/watchDownloads";
+import { summarizeDownloads, deselect, finishBatch, DEFAULT_LABEL } from "../lib/downloadSummary";
+import { Modal } from "../components/Modal";
+import { PageButtons } from "../components/Pagination";
 import { DownloadRate } from "./DownloadRate";
 import { useSite } from "../lib/Site";
 import { galleryUrl } from "../lib/session";
@@ -18,7 +23,6 @@ import { RemoteImg } from "../components/RemoteImg";
 import "./downloads.css";
 
 const DEFAULT_PAGE_SIZE = 9;
-const DEFAULT_LABEL = "默认";
 // Kept in memory only, so search text never goes to disk.
 const position = {label:DEFAULT_LABEL, keyword:"", page:0, top:0, status:"",size:DEFAULT_PAGE_SIZE};
 
@@ -28,7 +32,7 @@ const STATE_TEXT: Record<string, string> = {
   wait: "等待",
   downloading: "下载中",
   finished: "已完成",
-  failed: "失败已停止",
+  failed: "失败",
 };
 
 export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void }) {
@@ -64,48 +68,29 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
       .catch(() => {}).finally(()=>setReady(true));
   }, []);
 
-  const refresh = useCallback(() => {
-    downloadList()
-      .then((list) => {
-        setItems(list);
-        setError(null);
-      })
-      .catch((e) => setError(String(e)))
-      .finally(() => setLoading(false));
-  }, []);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => watchDownloads(onDownloadChanged, downloadList,
+    list => { setItems(list); setError(null); setLoading(false); },
+    error => { setError(String(error)); setLoading(false); },
+  ), [retry]);
 
   useEffect(() => {
-    refresh();
-  }, [refresh]);
-
-  useEffect(() => {
-    let un: (() => void) | undefined;
-    let unP: (() => void) | undefined;
-    onDownloadChanged((payload) => {
-      if (Array.isArray(payload)) {
-        setItems(payload);
-      } else {
-        refresh();
-      }
-      setError(null);
-    }).then((u) => (un = u));
-    onDownloadProgress((p) => {
+    let active = true;
+    const progress = onDownloadProgress((p) => {
+      if (!active) return;
       setItems((prev) =>
         prev.map((it) =>
           it.gid === p.gid ? { ...it, complete: p.complete, total: p.total } : it,
         ),
       );
-    }).then((u) => (unP = u));
+    }).catch(() => undefined);
     return () => {
-      un?.();
-      unP?.();
+      active = false;
+      void progress.then(off => off?.());
     };
-  }, [refresh]);
+  }, []);
 
-  const labels = useMemo(() => {
-    const set = new Set(items.map((i) => i.label || DEFAULT_LABEL));
-    return Array.from(set).sort();
-  }, [items]);
+  const { labels, counts, stats, failures, current } = useMemo(() => summarizeDownloads(items), [items]);
 
   useEffect(() => {
     if (!loading && labelFilter && !labels.includes(labelFilter)) setLabelFilter(DEFAULT_LABEL);
@@ -126,7 +111,6 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
     });
   }, [items, labelFilter, keyword,status]);
 
-  const failures = items.filter((it) => it.state === "failed" || it.failures?.length);
   const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
   const scrollArea = useRef<HTMLDivElement>(null);
   const safePage = Math.min(page, pageCount - 1);
@@ -154,22 +138,13 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
   const runBatch = useCallback((ops: Array<() => Promise<unknown>>) => {
     if (!ops.length) return;
     setBusyAll(true);
-    Promise.all(ops.map((fn) => Promise.resolve().then(fn)))
+    finishBatch(ops)
       .catch((e) => setError(String(e)))
       .finally(() => setBusyAll(false));
   }, []);
 
-  const current = items.find(i => i.state === "downloading");
-  const stats = useMemo(() => {
-    const total = items.length;
-    const completed = items.filter((i) => i.state === "finished").length;
-    const active = items.filter((i) => i.state === "downloading").length;
-    const waiting = items.filter((i) => i.state === "wait").length;
-    return { total, completed, active, waiting };
-  }, [items]);
-
   const selectedGids = useMemo(
-    () => items.filter((i) => selected.has(i.gid)),
+    () => selected.size ? items.filter((i) => selected.has(i.gid)) : [],
     [items, selected],
   );
 
@@ -214,7 +189,7 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
     setError(null);
     runBatch(deleteFor.map((gid) => () => downloadDelete(gid, erase)));
     setDeleteFor(null);
-    setSelected(prev => new Set([...prev].filter(id => !deleteFor.includes(id))));
+    setSelected(prev => deselect(prev, deleteFor));
   };
   const batchRelabel = () => {
     if (selectedGids.length) setRelabelFor(selectedGids.map((i) => i.gid));
@@ -223,7 +198,7 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
   const applyRelabel = (gids: number[], label: string) => {
     runBatch(gids.map((g) => () => downloadRelabel(g, label)));
     setRelabelFor(null);
-    setSelected(prev => new Set([...prev].filter(id => !gids.includes(id))));
+    setSelected(prev => deselect(prev, gids));
   };
 
   const relabelCurrent =
@@ -239,10 +214,10 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
 
       <div className="dl-stats">
         {[["","共",stats.total],["finished","已完成",stats.completed],["downloading","下载中",stats.active],["wait","等待",stats.waiting],
-          ["paused","已暂停",items.filter(i=>i.state==="paused").length],["failed","失败",items.filter(i=>i.state==="failed").length]
+          ["paused","已暂停",stats.paused],["failed","失败",stats.failed]
         ].map(([key,title,count])=><button key={key} aria-pressed={status===key} onClick={()=>{
           setStatus(String(key));setLabelFilter("");setKeyword("");setPage(0);scrollArea.current?.scrollTo(0,0);
-        }}>{title} {count}</button>)}
+        }}>{title} {loading ? "—" : count}</button>)}
         <DownloadRate key={current?.gid} task={current} />
       </div>
 
@@ -258,7 +233,7 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
           >
             {DEFAULT_LABEL}
             <span className="dl-count">
-              {items.filter((i) => (i.label || DEFAULT_LABEL) === DEFAULT_LABEL).length}
+              {counts.get(DEFAULT_LABEL) ?? 0}
             </span>
           </button>
           {labels
@@ -274,7 +249,7 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
               >
                 {l}
                 <span className="dl-count">
-                  {items.filter((i) => (i.label || DEFAULT_LABEL) === l).length}
+                  {counts.get(l)}
                 </span>
               </button>
             ))}
@@ -293,18 +268,18 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
       {error && (
         <div className="state">
           <p>{error}</p>
-          <button onClick={refresh}>重试</button>
+          <button onClick={() => setRetry(n => n + 1)}>重试</button>
         </div>
       )}
-      {!error && loading && <div className="state">加载下载列表…</div>}
-      {!error && !loading && filtered.length === 0 && (
+      {!error && (loading || !ready) && <Skeleton view="downloads" covers={showThumb} count={pageSize} />}
+      {!error && !loading && ready && filtered.length === 0 && (
         <div className="state">
-          <p>{keyword || status || labelFilter !== DEFAULT_LABEL ? "没有匹配的下载" : "还没有下载。可在画廊详情页点击「下载」加入队列。"}</p>
+          <p>{keyword || status || labelFilter !== DEFAULT_LABEL ? "没有匹配的下载" : "暂无下载"}</p>
         </div>
       )}
 
       <div className="dl-list">
-        {visible.map((d) => (
+        {ready && visible.map((d) => (
           <DownloadRow
             key={d.gid}
             item={d}
@@ -326,13 +301,7 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
 
       </div>
       <footer className="pagination dl-pagination">
-          <div className="pagination-buttons">
-            <button disabled={safePage <= 0} onClick={() => setPage(0)}>«</button>
-            <button disabled={safePage <= 0} onClick={() => setPage(safePage - 1)}>‹</button>
-            <span className="pagination-pos">{safePage + 1} / {pageCount}</span>
-            <button disabled={safePage >= pageCount - 1} onClick={() => setPage(safePage + 1)}>›</button>
-            <button disabled={safePage >= pageCount - 1} onClick={() => setPage(pageCount - 1)}>»</button>
-          </div>
+          <PageButtons page={safePage} pages={pageCount} onPage={setPage} />
         <div className="dl-footer-actions">
           {selecting && (
             <div className="dl-batchbar" role="group" aria-label="批量操作">
@@ -354,26 +323,22 @@ export function DownloadsPage({ onOpen }: { onOpen?: (item: GalleryItem) => void
         </div>
       </footer>
       {showFailures && (
-        <div className="dl-modal-backdrop" onMouseDown={() => setShowFailures(false)}>
-          <div className="dl-modal dl-failures" role="dialog" aria-modal="true" aria-label="失败详情"
-            onMouseDown={(e) => e.stopPropagation()}
-            onKeyDown={(e) => { if (e.key === "Escape") setShowFailures(false); }}>
-            <div className="dl-modal-title">失败详情
-              <button autoFocus className="dl-label" onClick={() => setShowFailures(false)}>关闭</button>
-            </div>
-            <div className="dl-failure-list">
-              {!failures.length && <p>暂无失败记录</p>}
-              {failures.map((item) => (
-                <section key={item.gid}>
-                  <strong>{item.title}（{item.complete}/{item.total}）</strong>
-                  {item.failures?.length ? item.failures.map((f) => (
-                    <div key={f.page}>第 {f.page} 页 · {f.reason} · 本轮重试 {f.retries} 次</div>
-                  )) : <div>暂无单页失败记录</div>}
-                </section>
-              ))}
-            </div>
+        <Modal className="dl-modal dl-failures" title="失败详情" onClose={() => setShowFailures(false)}>
+          <div className="dl-modal-title">失败详情
+            <button data-initial-focus className="dl-label" onClick={() => setShowFailures(false)}>关闭</button>
           </div>
-        </div>
+          <div className="dl-failure-list">
+            {!failures.length && <p>暂无失败记录</p>}
+            {failures.map((item) => (
+              <section key={item.gid}>
+                <strong>{item.title}（{item.complete}/{item.total}）</strong>
+                {item.failures?.length ? item.failures.map((f) => (
+                  <div key={f.page}>第 {f.page} 页 · {f.reason} · 本轮重试 {f.retries} 次</div>
+                )) : <div>暂无单页失败记录</div>}
+              </section>
+            ))}
+          </div>
+        </Modal>
       )}
 
       <RelabelDialog
@@ -423,7 +388,7 @@ function DownloadRow({
   return (
     <div className={`dl-row${selecting ? " selectable" : ""}${checked ? " selected" : ""}`}
       onClick={selecting ? e => {
-        if (!(e.target as Element).closest(".dl-row-actions, .dl-badge")) onToggle();
+        if (!(e.target as Element).closest(".dl-row-actions, .dl-badge, [role=button]")) onToggle();
       } : undefined}>
       {showThumb && (
         <div className="dl-thumb">
@@ -435,14 +400,15 @@ function DownloadRow({
         </div>
       )}
       <div className="dl-row-main">
-        <button type="button" className="dl-row-title" title={item.title} aria-pressed={selecting ? checked : undefined} onClick={selecting ? undefined : onOpen}>
+        <button type="button" className="dl-row-title" title={item.title}
+          onClick={selecting ? undefined : onOpen} aria-pressed={selecting ? checked : undefined}>
           {item.title}
         </button>
+      </div>
+      <div className="dl-progress">
         <div className={`dl-badge ${active ? "active" : item.state}`}>
           {STATE_TEXT[item.state] ?? item.state}
         </div>
-      </div>
-      <div className="dl-progress">
         <div className="dl-progress-bar">
           <div
             className={`dl-progress-fill ${active ? "active" : ""}`}
@@ -455,7 +421,7 @@ function DownloadRow({
       </div>
       <div className="dl-row-actions">
         {item.state === "failed" || item.state === "paused" || item.state === "none" ? (
-          <button className="primary" onClick={onStart} disabled={busy}>继续</button>
+          <button onClick={onStart} disabled={busy}>继续</button>
         ) : active || item.state === "wait" ? (
           <button onClick={onStop} disabled={busy}>暂停</button>
         ) : item.state === "finished" ? (
@@ -485,22 +451,19 @@ function DeleteDialog({
   }, [open]);
   if (!open) return null;
   return (
-    <div className="dl-modal-backdrop" onMouseDown={onClose}>
-      <div className="dl-modal" onMouseDown={(e) => e.stopPropagation()}>
-        <div className="dl-modal-title">删除{count > 1 ? `（${count} 项）` : "下载"}</div>
-        <p className="dl-delete-hint">确认后将从列表中移除记录；勾选下方选项可一并删除已下载文件。</p>
-        <div className="dl-delete-footer">
-          <label className="dl-delete-erase">
-            <input type="checkbox" checked={erase} onChange={(e) => setErase(e.target.checked)} />
-            同时删除已下载文件
-          </label>
-          <div className="dl-delete-actions">
-            <button onClick={onClose}>取消</button>
-            <button className="danger" onClick={() => onConfirm(erase)}>确认</button>
-          </div>
+    <Modal className="dl-modal" title="删除下载" onClose={onClose}>
+      <div className="dl-modal-title">删除{count > 1 ? `（${count} 项）` : "下载"}</div>
+      <div className="dl-delete-footer">
+        <label className="dl-delete-erase">
+          <input type="checkbox" checked={erase} onChange={(e) => setErase(e.target.checked)} />
+          同时删除已下载文件
+        </label>
+        <div className="dl-delete-actions">
+          <button onClick={onClose}>取消</button>
+          <button className="danger" onClick={() => onConfirm(erase)}>{erase ? "删除记录和文件" : "移除记录"}</button>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }
 
@@ -531,34 +494,32 @@ function RelabelDialog({
     if (trimmed) apply(trimmed);
   };
   return (
-    <div className="dl-modal-backdrop" onMouseDown={onClose}>
-      <div className="dl-modal" onMouseDown={(e) => e.stopPropagation()}>
-        <div className="dl-modal-title">修改标签</div>
-        <div className="dl-modal-labels">
-          {labels.map((l) => (
-            <button
-              key={l}
-              className={`dl-modal-label${l === current ? " active" : ""}`}
-              onClick={() => apply(l)}
-            >
-              {l}
-            </button>
-          ))}
-        </div>
-        <div className="dl-modal-new">
-          <input
-            autoFocus
-            className="dl-modal-input"
-            placeholder="新建标签…"
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && create()}
-          />
-          <button onClick={create} disabled={!trimmed}>新建</button>
-        </div>
-        <button className="dl-modal-close" onClick={onClose}>关闭</button>
+    <Modal className="dl-modal" title="修改标签" onClose={onClose}>
+      <div className="dl-modal-title">修改标签</div>
+      <div className="dl-modal-labels">
+        {labels.map((l) => (
+          <button
+            key={l}
+            className={`dl-modal-label${l === current ? " active" : ""}`}
+            onClick={() => apply(l)}
+          >
+            {l}
+          </button>
+        ))}
       </div>
-    </div>
+      <div className="dl-modal-new">
+        <input
+          data-initial-focus
+          className="dl-modal-input"
+          placeholder="新建标签…"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && create()}
+        />
+        <button onClick={create} disabled={!trimmed}>新建</button>
+      </div>
+      <button className="dl-modal-close" onClick={onClose}>关闭</button>
+    </Modal>
   );
 }
 

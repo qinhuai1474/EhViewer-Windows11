@@ -83,7 +83,7 @@ function LoadingIndicator({
         className={`${className} reader-loading-det`}
         role="status"
         aria-label={`${label} ${pct}%`}
-        style={{ background: `conic-gradient(var(--color-accent) ${pct}%, rgba(91,141,239,0.25) ${pct}%)` }}
+        style={{ background: `conic-gradient(var(--accent-fg) ${pct}%, var(--accent-soft) ${pct}%)` }}
       >
         <span>{pct}%</span>
       </div>
@@ -132,7 +132,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
   };
   const [resources] = useState(() => new ReaderImages());
   const failedRef = useRef<Set<number>>(new Set());
-  const isSeekingRef = useRef(false);
+  const jumpTarget = useRef<number | null>(null);
   const attemptRef = useRef<Record<number, number>>({});
   const idleTimerRef = useRef<number | null>(null);
   const pagerPrefetchRef = useRef(false);
@@ -140,8 +140,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
   const [failed, setFailed] = useState<Set<number>>(new Set());
   const [progress, setProgress] = useState<Record<number, number>>({});
   const [forwardPreload, setForwardPreload] = useState(VERT_AHEAD_DEFAULT);
-  const [norm, setNorm] = useState(0); // vertical scroll fraction 0..1 (slider + progress bar)
-  const [thumbOpen, setThumbOpen] = useState(false);
+  const fraction = (index + 1) / Math.max(1, item.pages);
   const [barHidden, setBarHidden] = useState(false);
   const [adjMap, setAdjMap] = useState<Record<number, { rot: number; flip: boolean }>>({});
 
@@ -220,10 +219,10 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
   }, [idle, resources, heldPage]);
 
   const loadRange = useCallback(
-    async (center: number, mode: "near" | "ahead" | "hover" = "near") => {
+    async (center: number, mode: "near" | "ahead" = "near") => {
       const session = resources.generation;
       const wanted = (i: number) => !isBackground() && resources.generation === session &&
-        (mode === "hover" || inWindow(i, indexRef.current, ahead.current));
+        inWindow(i, indexRef.current, ahead.current);
       const min = Math.max(0, center - 2);
       const max = Math.min(item.pages, center + 3);
       const jobs: number[] = [];
@@ -339,15 +338,25 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
     el.querySelector<HTMLElement>(`[data-index="${p}"]`)?.scrollIntoView({ block: "start" });
   }, []);
 
-  useEffect(() => {
-    if (direction === "vertical") scrollToIndex(indexRef.current);
-  }, [direction, scrollToIndex]);
+  // The target may be outside the old window. Align after React mounts it.
+  useLayoutEffect(() => {
+    jumpTarget.current = direction === "vertical" ? indexRef.current : null;
+  }, [direction]);
+
+  useLayoutEffect(() => {
+    if (jumpTarget.current !== index) return;
+    scrollToIndex(index);
+    if (failed.has(index)) jumpTarget.current = null;
+  }, [index, direction, images, failed, scrollToIndex]);
 
   const goto = useCallback(
     (p: number) => {
       const next = Math.max(0, Math.min(item.pages - 1, p));
+      if (direction === "vertical") {
+        jumpTarget.current = next;
+        if (next === indexRef.current) scrollToIndex(next);
+      }
       setIndex(next);
-      if (direction === "vertical") scrollToIndex(next);
     },
     [item.pages, direction, scrollToIndex],
   );
@@ -366,20 +375,15 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
     });
   }, [index]);
 
-  // Continuous seek: write a scroll fraction (0..1) directly to the viewport.
-  const applyNorm = useCallback((k: number) => {
-    const el = listRef.current;
-    if (!el) return;
-    const maxScroll = el.scrollHeight - el.clientHeight;
-    if (maxScroll > 0) el.scrollTop = Math.min(maxScroll, Math.max(0, k * maxScroll));
-  }, []);
-
   // Keyboard navigation.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      // Never intercept while the user is interacting with a form control.
       const t = e.target as HTMLElement | null;
-      if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA")) return;
+      // A closed direction picker must not consume page keys or type-to-select.
+      if (t?.matches("select[data-direction]:not(:open)")) {
+        if (e.altKey || e.ctrlKey || e.metaKey) return;
+        if (e.key.length === 1 || /^(Arrow|Page|Home|End)/.test(e.key)) e.preventDefault();
+      } else if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA")) return;
       switch (e.key) {
         case "ArrowRight":
         case "d":
@@ -443,6 +447,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
     if (scrollRaf.current != null) return;
     scrollRaf.current = requestAnimationFrame(() => {
       scrollRaf.current = null;
+      if (jumpTarget.current !== null) return;
       const el = listRef.current;
       if (!el) return;
       const mid = el.getBoundingClientRect().top + el.clientHeight / 2;
@@ -459,24 +464,8 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
         }
       }
       if (best >= 0) setIndex((cur) => (cur === best ? cur : best));
-      if (!isSeekingRef.current) {
-        const maxScroll = el.scrollHeight - el.clientHeight;
-        const n = maxScroll > 0 ? Math.min(1, Math.max(0, el.scrollTop / maxScroll)) : 0;
-        setNorm(n);
-      }
     });
   }, []);
-
-  // Sync the shared scroll fraction when (re)entering vertical mode.
-  useEffect(() => {
-    if (!verticalRef.current) return;
-    const el = listRef.current;
-    if (el) {
-      const maxScroll = el.scrollHeight - el.clientHeight;
-      const n = maxScroll > 0 ? Math.min(1, Math.max(0, el.scrollTop / maxScroll)) : 0;
-      setNorm(n);
-    }
-  }, [direction]);
 
   // Persist per-page orientation corrections for this gallery.
   useEffect(() => {
@@ -512,6 +501,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
   }, [direction]);
 
   const onWheel = useCallback((e: React.WheelEvent) => {
+    jumpTarget.current = null;
     if (!e.ctrlKey) return;
     e.preventDefault();
     setZoom("custom");
@@ -519,6 +509,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
   }, []);
 
   const onPointerDown = useCallback((e: React.PointerEvent) => {
+    jumpTarget.current = null;
     const el = listRef.current;
     if (!el) return;
     if (e.target instanceof Element && e.target.closest("button")) return;
@@ -591,6 +582,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
 
   const onDirectionChange = useCallback((e: React.ChangeEvent<HTMLSelectElement>) => {
     const v = e.currentTarget.value as Direction;
+    e.currentTarget.blur();
     setDirection(v);
     settingsSet("reading_direction", v).catch(() => undefined);
   }, []);
@@ -634,8 +626,6 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
   useEffect(() => {
     if (verticalRef.current) {
       const loadedIdx = Object.keys(images).map(Number);
-      // Never extend the scroll window to a distant thumbnail or old jump target.
-      if (thumbOpen && loadedIdx.length <= VERT_BEHIND + forwardPreload + 9) return;
       if (loadedIdx.every(i => i >= index - VERT_BEHIND && i <= index + forwardPreload + 9)) return;
       const maxLoaded = Math.min(index + forwardPreload + 2, loadedIdx.length ? Math.max(...loadedIdx) : index);
       const lo = Math.max(0, index - VERT_BEHIND);
@@ -663,7 +653,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
         return next;
       });
     }
-  }, [item.pages, index, images, forwardPreload, vertical, heldPage, thumbOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [item.pages, index, images, forwardPreload, vertical, heldPage]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useLayoutEffect(() => resources.commit(images), [resources, images]);
 
@@ -736,7 +726,7 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
   }
 
   return (
-    <div className={fullscreen ? "reader reader-fullscreen" : "reader"}>
+    <div data-background={background || undefined} className={fullscreen ? "reader reader-fullscreen" : "reader"}>
       <div
         className={"reader-toolbar" + (barHidden ? " reader-toolbar-hidden" : "")}
         onMouseEnter={() => setBarHidden(false)}
@@ -744,31 +734,15 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
         <button onClick={onBack}>← 退出</button>
         <b>{index + 1} / {item.pages}</b>
         <input
-          className={"reader-slider" + (vertical ? " reader-slider-cont" : "")}
+          className="reader-slider"
           type="range"
           min={0}
-          max={vertical ? 1000 : Math.max(0, item.pages - 1)}
-          value={vertical ? Math.round(norm * 1000) : index}
-          onInput={(e) => {
-            const v = Number(e.currentTarget.value);
-            if (vertical) {
-              isSeekingRef.current = true;
-              const k = Math.min(1, Math.max(0, v / 1000));
-              setNorm(k);
-              applyNorm(k);
-            } else {
-              goto(v);
-            }
-          }}
-          onPointerUp={() => {
-            isSeekingRef.current = false;
-          }}
-          onPointerCancel={() => {
-            isSeekingRef.current = false;
-          }}
-          aria-label={vertical ? "连续定位" : "跳转页码"}
+          max={Math.max(0, item.pages - 1)}
+          value={index}
+          onChange={(e) => goto(Number(e.currentTarget.value))}
+          aria-label="跳转页码"
         />
-        <select value={direction} onChange={onDirectionChange}>
+        <select data-direction aria-label="阅读方向" value={direction} onChange={onDirectionChange}>
           {Object.entries(PORTS).map(([v, l]) => (
             <option key={v} value={v}>
               {l}
@@ -817,6 +791,9 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
                   src={images[i]}
                   alt={`第 ${i + 1} 页`}
                   className="reader-img-v"
+                  onLoad={() => {
+                    if (jumpTarget.current === i) scrollToIndex(i);
+                  }}
                   style={{ ...imgStyleFor(zoom), ...adjStyleFor(adjMap[i]) }}
                 />
               ) : state === "failed" ? (
@@ -847,37 +824,9 @@ function Reader({ item, startIndex, onBack }: Props & { startIndex: number }) {
           <LoadingIndicator className="reader-loading" percent={progress[index]} />
         )}
       </div>
-      {vertical && (
-        <div className="reader-thumbstrip">
-          <button
-            className="reader-thumb-toggle"
-            onClick={() => setThumbOpen((o) => !o)}
-            title={thumbOpen ? "收起缩略图" : "展开缩略图"}
-          >
-            {thumbOpen ? "›" : "‹"}
-          </button>
-          {thumbOpen && (
-            <div className="reader-thumb-list">
-              {Array.from({ length: item.pages }, (_, i) => (
-                <button
-                  key={i}
-                  className={"reader-thumb" + (i === index ? " reader-thumb-cur" : "")}
-                  title={`第 ${i + 1} 页`}
-                  onMouseEnter={() => {
-                    if (!images[i] && !failed.has(i)) loadRange(i, "hover");
-                  }}
-                  onClick={() => goto(i)}
-                >
-                  {images[i] ? <img src={images[i]} alt="" loading="lazy" /> : <span>{i + 1}</span>}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
       <div className="reader-progress">
-        <div style={{ width: `${(vertical ? norm : (index + 1) / item.pages) * 100}%` }} />
-        {vertical && <span className="reader-progress-label">{Math.round(norm * 100)}%</span>}
+        <div style={{ width: `${fraction * 100}%` }} />
+        {vertical && <span className="reader-progress-label">{Math.round(fraction * 100)}%</span>}
       </div>
     </div>
   );

@@ -147,11 +147,3 @@ pub struct OnlinePage {
     pub origin_image_url: Option<String>,
     pub show_key: Option<String>,
 }
-
-/// One row of the `gdata` token response.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GalleryToken {
-    pub gid: u64,
-    pub token: String,
-}

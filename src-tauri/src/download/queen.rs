@@ -24,6 +24,7 @@ use tokio::sync::Semaphore;
 /// Result of a completed `SpiderQueen.run()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueenResult {
+    Unavailable { complete: u32 },
     DiskFull {complete:u32},
     Restricted {
         complete: u32,
@@ -96,7 +97,11 @@ impl NetworkImageFetcher {
         // Coalesce cache misses without serializing image transfers.
         let _guard = self.preview_lock.lock().await;
         if self.per_page.load(Ordering::Relaxed) == 0 {
-            let first = engine::get_preview_set(self.site, self.gid, &self.token, 0).await?;
+            let first = engine::get_preview_set(self.site, self.gid, &self.token, 0).await
+                .map_err(|e| match e {
+                    EhError::Http(404 | 410) => EhError::GalleryNotFound,
+                    other => other,
+                })?;
             if first.is_empty() {
                 return Err(EhError::Parse("预览列表为空".into()));
             }
@@ -206,6 +211,7 @@ fn pick_fullsize_url(online: &crate::client::data::OnlinePage) -> String {
 type PageReport = Arc<dyn Fn(u32, Option<(&'static str, u32)>) + Send + Sync>;
 
 struct SpiderQueenInner {
+    on_scan: Option<Box<dyn Fn(&std::collections::HashSet<u32>) + Send + Sync>>,
     report: Option<PageReport>,
     total: u32,
     threads: usize,
@@ -225,6 +231,15 @@ pub struct SpiderQueen {
     inner: Arc<SpiderQueenInner>,
 }
 
+// Transfers finish out of order. Only consecutive page numbers count.
+fn record_failure(pages: &mut std::collections::HashSet<u32>, index: u32) -> bool {
+    const LIMIT: u32 = 5;
+    pages.insert(index);
+    let before = (0..index).rev().take_while(|i| pages.contains(i)).count();
+    let after = (index + 1..).take_while(|i| pages.contains(i)).count();
+    before + 1 + after >= LIMIT as usize
+}
+
 impl SpiderQueen {
     pub fn new(
         total: u32,
@@ -237,6 +252,7 @@ impl SpiderQueen {
     ) -> Self {
         Self {
             inner: Arc::new(SpiderQueenInner {
+                on_scan: None,
                 report: None,
                 total,
                 threads: threads.max(1),
@@ -252,7 +268,8 @@ impl SpiderQueen {
         }
     }
 
-    pub fn with_previous(mut self, previous:u32)->Self {
+    pub fn with_previous(mut self, previous:u32, scan: impl Fn(&std::collections::HashSet<u32>) + Send + Sync + 'static)->Self {
+        Arc::get_mut(&mut self.inner).unwrap().on_scan = Some(Box::new(scan));
         Arc::get_mut(&mut self.inner).unwrap().previous=Some(previous);
         self
     }
@@ -290,12 +307,16 @@ impl SpiderQueen {
         let Ok(Ok(existing)) = scan else {
             return QueenResult::SetupFailed { complete: inner.previous.unwrap_or(0) };
         };
+        if let Some(scan) = &inner.on_scan { scan(&existing); }
         let mut done = existing.len() as u32;
         if inner.previous.is_some_and(|p|p!=done) && done<total {
             if let Some(cb)=&inner.on_page {cb(done,total);}
         }
         let mut missing = (0..total).filter(|i| !existing.contains(i));
         let mut failed = 0;
+        let mut failed_pages = std::collections::HashSet::new();
+        let mut skip_round = false;
+        let mut unavailable = false;
         let mut restricted = None;
         let mut disk_full=false;
         // Allow one lookahead job per gallery. Only the URL is prepared while
@@ -304,32 +325,39 @@ impl SpiderQueen {
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             // Exhausted pages are gaps for the next queue round.
-            while tasks.len() < inner.threads + usize::from(inner.lookahead)
+            while !skip_round && !unavailable && !disk_full && restricted.is_none()
+                && tasks.len() < inner.threads + usize::from(inner.lookahead)
                 && !inner.cancel.load(Ordering::Relaxed)
             {
                 let Some(index) = missing.next() else { break };
                 let job = self.inner.clone();
                 let slots = transfers.clone();
                 tasks.spawn(async move {
-                    fetch_with_retry(&job, index, &slots).await
+                    (index, fetch_with_retry(&job, index, &slots).await)
                 });
             }
             let Some(result) = tasks.join_next().await else {
                 break;
             };
-            if let Ok(Err(err)) = &result {
+            if let Ok((index, Err(err))) = &result {
                 if matches!(err,EhError::StorageFull){ disk_full=true; tasks.abort_all(); }
                 if let Some(reason) = err.restriction() {
                     restricted = Some(reason);
                     tasks.abort_all();
+                } else if matches!(err, EhError::GalleryNotFound) {
+                    unavailable = true;
+                    tasks.abort_all();
+                } else if !disk_full && !skip_round && record_failure(&mut failed_pages, *index) {
+                    skip_round = true;
+                    tasks.abort_all();
                 }
             }
-            if matches!(result, Ok(Ok(()))) {
+            if matches!(result, Ok((_, Ok(())))) {
                 done += 1;
                 if let Some(cb) = &inner.on_page {
                     cb(done, total);
                 }
-            } else {
+            } else if !matches!(result, Err(e) if e.is_cancelled()) {
                 failed += 1;
             }
         }
@@ -340,6 +368,8 @@ impl SpiderQueen {
             }
         } else if disk_full { QueenResult::DiskFull{complete:done} } else if inner.cancel.load(Ordering::Relaxed) {
             QueenResult::Cancelled { complete: done }
+        } else if unavailable {
+            QueenResult::Unavailable { complete: done }
         } else if done == total {
             QueenResult::Done { complete: done }
         } else {
@@ -411,6 +441,14 @@ async fn fetch_with_retry(
                 job.cancel.store(true, Ordering::Relaxed);
                 return Err(e);
             }
+            Err(EhError::GalleryNotFound) => {
+                if !job.cancel.load(Ordering::Relaxed) {
+                    if let Some(report) = &job.report {
+                        report(index + 1, Some(("画廊已移除或不可用", attempt)));
+                    }
+                }
+                return Err(EhError::GalleryNotFound);
+            }
             Err(e) => last = e,
         }
         if attempt >= job.max_retries || job.cancel.load(Ordering::Relaxed) {
@@ -425,6 +463,7 @@ async fn fetch_with_retry(
                             "传输中断" => "传输中断",
                             _ => stage,
                         },
+                        EhError::Http(403) => "图片地址被拒绝",
                         EhError::Http(404) => "资源不存在",
                         _ => stage,
                     };
@@ -450,7 +489,6 @@ mod tests {
     use super::*;
 
     struct MockFetcher {
-        #[allow(dead_code)]
         tag: &'static str,
         fail_first: std::collections::HashMap<u32, u32>,
         delay_ms: u64,
@@ -817,6 +855,63 @@ mod tests {
         assert_eq!(std::fs::read(original).unwrap(),b"GIF89a-existing");
         assert!(reports.lock().unwrap().contains(&(2,None)));
         assert!(reports.lock().unwrap().contains(&(3,Some(("图片写入失败",1)))));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn removed_gallery_stops_at_first_page() {
+        struct Gone(AtomicU32);
+        impl ImageFetcher for Gone {
+            fn resolve(&self, _: u32) -> FetchFuture<'_, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(EhError::GalleryNotFound) })
+            }
+            fn fetch(&self, _: u32, _: String, _: Duration) -> FetchFuture<'_, Vec<u8>> {
+                panic!("unexpected fetch")
+            }
+        }
+        let dir = tmp_dir("removed");
+        let gone = Arc::new(Gone(AtomicU32::new(0)));
+        let queen = SpiderQueen::new(30, 1, Duration::from_secs(2), 5, dir.clone(),
+            gone.clone(), Arc::new(AtomicBool::new(false)));
+        assert_eq!(queen.run().await, QueenResult::Unavailable { complete: 0 });
+        assert_eq!(gone.0.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn consecutive_failures_follow_page_numbers() {
+        let mut pages = std::collections::HashSet::new();
+        for index in [0, 3, 5, 1, 4, 4] {
+            assert!(!record_failure(&mut pages, index));
+        }
+        assert!(record_failure(&mut pages, 2));
+    }
+
+    #[tokio::test]
+    async fn five_failed_pages_skip_only_the_current_round() {
+        struct Broken(AtomicU32);
+        impl ImageFetcher for Broken {
+            fn resolve(&self, index: u32) -> FetchFuture<'_, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if index == 4 { Ok("ok".into()) } else { Err(EhError::Network("timeout".into())) }
+                })
+            }
+            fn fetch(&self, _: u32, _: String, _: Duration) -> FetchFuture<'_, Vec<u8>> {
+                Box::pin(async { Ok(b"GIF89a-next".to_vec()) })
+            }
+        }
+        let dir = tmp_dir("skip-round");
+        let broken = Arc::new(Broken(AtomicU32::new(0)));
+        let cancel = Arc::new(AtomicBool::new(false));
+        for attempts in [10, 19] {
+            let queen = SpiderQueen::new(30, 1, Duration::from_secs(2), 0, dir.clone(),
+                broken.clone(), cancel.clone()).with_lookahead(false);
+            assert!(matches!(queen.run().await, QueenResult::Failed { complete: 1, failed: 9 }));
+            assert_eq!(broken.0.load(Ordering::SeqCst), attempts);
+            assert!(!cancel.load(Ordering::Relaxed));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

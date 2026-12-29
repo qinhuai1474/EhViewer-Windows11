@@ -48,11 +48,13 @@ async fn network_diag() -> client::diag::NetDiag {
 
 /// Fetches a gallery list page (normal or popular) and returns parsed items + navigation.
 #[tauri::command]
-async fn get_gallery_list(url: String) -> Result<client::data::GalleryListResult, String> {
+async fn get_gallery_list(state: tauri::State<'_, AppState>, url: String) -> Result<client::data::GalleryListResult, String> {
     if !client::url::is_allowed_url(&url) {
         return Err("仅允许访问 E-Hentai / ExHentai 站点".to_string());
     }
-    client::engine::get_gallery_list(&url)
+    let japanese = state.settings.lock().unwrap().config.gallery_title
+        == client::config::GALLERY_TITLE_JAPANESE;
+    client::engine::get_gallery_list(&url, japanese)
         .await
         .map_err(|e| e.to_string())
 }
@@ -234,7 +236,19 @@ async fn downloaded_history(app:tauri::AppHandle,ids:Vec<u64>)->Result<Vec<u64>,
 
 /// Returns the full download list.
 #[tauri::command]
-async fn download_list(app: tauri::AppHandle) -> Result<Vec<db::DownloadDto>, String> {
+async fn queued_gallery_ids(app: tauri::AppHandle) -> Result<Vec<u64>, String> {
+    app.state::<AppState>().db.queued_gallery_ids().map_err(|_| "读取下载状态失败".into())
+}
+
+#[tauri::command]
+async fn has_local_download(app: tauri::AppHandle, gid: u64) -> Result<bool, String> {
+    app.state::<AppState>().db.get_download(gid)
+        .map(|rec| rec.is_some_and(|r| r.complete > 0))
+        .map_err(|_| "读取下载状态失败".into())
+}
+
+#[tauri::command]
+async fn download_list(app: tauri::AppHandle) -> Result<Vec<db::DownloadRow>, String> {
     let m = app.state::<Arc<DownloadManager>>();
     m.list_downloads()
 }
@@ -269,6 +283,12 @@ fn open_scan_folder(app:tauri::AppHandle,path:String)->Result<(),String>{
 // ----- settings commands -----
 
 const EV_SETTINGS_CHANGED: &str = "settings-changed";
+
+fn apply_media_settings(s: &settings::Settings) {
+    ehimg::set_cache_max_mb(s.image_cache_size_mb);
+    client::client::set_max_retries(s.max_retries);
+    client::thumb::set_resolution(s.thumb_resolution);
+}
 
 /// Applies tag-translation state (enabled flag + imported file) to the singleton.
 fn apply_tag_settings(s: &settings::Settings) {
@@ -306,9 +326,7 @@ fn settings_set(
         guard.save(&state.settings_path).map_err(|e| e.to_string())?;
         let snap = guard.clone();
         client::engine::apply_settings(&snap);
-        ehimg::set_cache_max_mb(snap.image_cache_size_mb);
-        client::client::set_max_retries(snap.max_retries);
-        client::thumb::set_resolution(snap.thumb_resolution);
+        apply_media_settings(&snap);
         apply_tag_settings(&snap);
         snap
     };
@@ -342,9 +360,7 @@ fn cookie_save(
         guard.save(&state.settings_path).map_err(|e| e.to_string())?;
         let snap = guard.clone();
         client::engine::apply_settings(&snap);
-        ehimg::set_cache_max_mb(snap.image_cache_size_mb);
-        client::client::set_max_retries(snap.max_retries);
-        client::thumb::set_resolution(snap.thumb_resolution);
+        apply_media_settings(&snap);
         snap
     };
     let _ = app.emit(EV_SETTINGS_CHANGED, ());
@@ -492,9 +508,7 @@ fn import_data(
         let snap = bundle.restore(&state.db, &state.settings_path, &current, confirmed_count)?;
         *current = snap;
         client::engine::apply_settings(&current);
-        ehimg::set_cache_max_mb(current.image_cache_size_mb);
-        client::client::set_max_retries(current.max_retries);
-        client::thumb::set_resolution(current.thumb_resolution);
+        apply_media_settings(&current);
         apply_tag_settings(&current);
         Ok(())
     };
@@ -509,6 +523,14 @@ fn set_setting_field(s: &mut settings::Settings, key: &str, value: &serde_json::
     let str_v = value.as_str().map(str::to_string);
     let some_str = str_v.clone().filter(|v| !v.is_empty());
     match key {
+        "show_japanese_title" => {
+            use client::config::{GALLERY_TITLE_DEFAULT, GALLERY_TITLE_JAPANESE};
+            s.config.gallery_title = match value.as_bool() {
+                Some(true) => GALLERY_TITLE_JAPANESE,
+                Some(false) => GALLERY_TITLE_DEFAULT,
+                None => return Err("标题语言设置无效".into()),
+            }.into();
+        }
         "site" => s.site = value.as_u64().unwrap_or(0) as u8,
         "tag_translation_enabled" => s.tag_translation_enabled = value.as_bool().unwrap_or(false),
         "tag_translation_file" => s.tag_translation_file = some_str,
@@ -654,9 +676,7 @@ pub fn run() {
                 .app_cache_dir()
                 .unwrap_or_else(|_| config_dir.clone());
             ehimg::set_cache_dir(cache_dir);
-            ehimg::set_cache_max_mb(settings.image_cache_size_mb);
-            client::client::set_max_retries(settings.max_retries);
-            client::thumb::set_resolution(settings.thumb_resolution);
+            apply_media_settings(&settings);
 
             let db = Arc::new(db);
             let settings = Arc::new(std::sync::Mutex::new(settings));
@@ -719,6 +739,17 @@ pub fn run() {
 
             if let Some(window) = app.get_webview_window("main") {
                 let win = window.clone();
+                #[cfg(windows)]
+                if let Ok(hwnd) = window.hwnd() {
+                    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR};
+                    // COLORREF stores #0d1117 in BGR order. Unsupported hosts keep the system color.
+                    let canvas: u32 = 0x0017110d;
+                    // SAFETY: the live window owns this HWND and the value outlives the synchronous call.
+                    unsafe {
+                        DwmSetWindowAttribute(hwnd.0, DWMWA_CAPTION_COLOR as u32,
+                            std::ptr::from_ref(&canvas).cast(), std::mem::size_of_val(&canvas) as u32);
+                    }
+                }
                 background::sync(&window);
                 window.on_window_event(move |event| {
                     if matches!(event, tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true)) {
@@ -764,6 +795,8 @@ pub fn run() {
             download_stop,
             download_delete,
             download_relabel,
+            queued_gallery_ids,
+            has_local_download,
             download_list,
             download_bytes,
             downloaded_history,
@@ -875,6 +908,17 @@ mod tests {
         assert_eq!(saved.favorite_authors, s.favorite_authors);
         set_setting_field(&mut s, "favorite_authors", &serde_json::json!([])).unwrap();
         assert!(s.favorite_authors.is_empty());
+    }
+
+    #[test]
+    fn japanese_title_preference_round_trips() {
+        let mut s = settings::Settings::default();
+        set_setting_field(&mut s, "show_japanese_title", &serde_json::json!(true)).unwrap();
+        let mut restored: settings::Settings =
+            serde_json::from_value(serde_json::to_value(s).unwrap()).unwrap();
+        assert!(restored.config.uconfig().contains("-tl_j-"));
+        set_setting_field(&mut restored, "show_japanese_title", &serde_json::json!(false)).unwrap();
+        assert!(restored.config.uconfig().contains("-tl_r-"));
     }
 
     #[test]

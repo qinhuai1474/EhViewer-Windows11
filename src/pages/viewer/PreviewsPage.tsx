@@ -1,4 +1,6 @@
-import { useSite } from "../../lib/Site";
+import { Skeleton } from "../../components/Skeleton";
+import { PageButtons } from "../../components/Pagination";
+import { useSitePreferences } from "../../lib/Site";
 import { useCallback, useEffect, useState } from "react";
 import type { GalleryItem } from "../../types";
 import type { PreviewItem } from "../../lib/types";
@@ -15,10 +17,10 @@ interface Props {
 }
 
 export function PreviewsPage({ item, onBack, onRead }: Props) {
-  const site = useSite();
+  const { site, showJpn } = useSitePreferences();
   const [pv, setPv] = useState<PreviewItem[]>([]);
   const [page, setPage] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const [perPage, setPerPage] = useState(0);
@@ -51,14 +53,14 @@ export function PreviewsPage({ item, onBack, onRead }: Props) {
     <section className="page v-previews">
       <div className="v-head">
         <button className="back" onClick={onBack}>← 返回详情</button>
-        <span className="v-dim">{item.title}</span>
+        <span className="v-dim">{(showJpn && item.titleJpn?.trim()) || item.title}</span>
       </div>
       <h1 className="page-title">缩略图</h1>
 
       {error ? (
         <div className="state"><p>{error}</p><button onClick={() => load(page)}>重试</button></div>
       ) : loading ? (
-        <div className="state">加载缩略图…</div>
+        <Skeleton view="previews" count={perPage || Math.min(item.pages || 24, 24)} />
       ) : pv.length === 0 ? (
         <div className="state">没有缩略图</div>
       ) : (
@@ -81,13 +83,7 @@ export function PreviewsPage({ item, onBack, onRead }: Props) {
       )}
 
       <div className="pagination">
-        <div className="pagination-buttons">
-          <button disabled={loading || page <= 0} onClick={() => load(0)}>«</button>
-          <button disabled={loading || page <= 0} onClick={() => load(page - 1)}>‹</button>
-          <span className="pagination-pos">{page + 1} / {totalPreviewPages}</span>
-          <button disabled={loading || page >= totalPreviewPages - 1} onClick={() => load(page + 1)}>›</button>
-          <button disabled={loading || page >= totalPreviewPages - 1} onClick={() => load(totalPreviewPages - 1)}>»</button>
-        </div>
+        <PageButtons page={page} pages={totalPreviewPages} onPage={load} loading={loading} />
         <button className="primary" disabled={loading || !pv.length} onClick={() => onRead(pv[0].index)}>从此页开始阅读</button>
       </div>
     </section>

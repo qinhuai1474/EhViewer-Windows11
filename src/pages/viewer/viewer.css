@@ -3,8 +3,8 @@
 .primary {
   padding: 8px 16px;
   border: none;
-  background: var(--color-accent);
-  color: #fff;
+  background: var(--accent-emphasis);
+  color: var(--on-emphasis);
   border-radius: 6px;
   cursor: pointer;
   font-weight: 600;
@@ -18,34 +18,43 @@
 }
 
 .v-dim {
-  color: var(--color-text-dim);
+  color: var(--fg-muted);
 }
 
 .v-detail-top {
   display: flex;
   gap: 20px;
 }
-.v-detail-cover img {
-  width: 240px;
-  height: auto;
+.v-detail-cover {
+  box-sizing:border-box; border:1px solid var(--border-default);
+  flex: 0 0 240px;
+  height: 320px;
   border-radius: 8px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  overflow: hidden;
+  background: var(--bg-subtle);
+}
+.v-detail-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
 }
 .v-detail-meta {
-  flex: 1;
-  min-width: 0;
+  flex: 1; min-width: 0; overflow-wrap: anywhere;
 }
 .v-title {
   margin: 0 0 6px;
   font-size: 20px;
   line-height: 1.35;
 }
+.v-read-local { margin-left: 12px; }
+.v-title-toggle:hover { background:var(--bg-hover); }
 .v-title-toggle {
+  padding:6px; border-radius: 6px;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   font-size: 13px;
-  color: var(--color-text-dim);
+  color: var(--fg-muted);
   margin-bottom: 10px;
   cursor: pointer;
 }
@@ -56,7 +65,7 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
   gap: 4px 18px;
-  font-size: 14px;
+  font-size: 14px; color:var(--fg-default);
 }
 .v-actions {
   display: flex;
@@ -65,9 +74,9 @@
 }
 .v-actions button {
   padding: 8px 16px;
-  border: 1px solid var(--color-border);
-  background: var(--color-bg-card);
-  color: var(--color-text);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--fg-default);
   border-radius: 6px;
   cursor: pointer;
 }
@@ -75,7 +84,7 @@
 .v-section {
   margin: 22px 0 8px;
   font-size: 16px;
-  border-bottom: 1px solid var(--color-border);
+  border-bottom: 1px solid var(--border-default);
   padding-bottom: 4px;
 }
 .v-tags {
@@ -91,20 +100,20 @@
   line-height: 1.5;
 }
 .v-tag-ns {
-  color: var(--color-accent);
-  font-weight: 600;
+  color: var(--fg-muted);
+  min-width: 76px;
   font-size: 13px;
 }
 .v-tag {
+  border:1px solid var(--border-default);
   padding: 2px 9px;
-  background: var(--color-bg-card);
-  border: 1px solid var(--color-border);
   border-radius: 12px;
+  background: var(--bg-subtle);
   font-size: 13px;
 }
 .v-comment {
-  background: var(--color-bg-card);
-  border: 1px solid var(--color-border);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
   border-radius: 8px;
   padding: 10px 12px;
   margin-bottom: 8px;
@@ -114,7 +123,7 @@
   margin: 6px 0 0;
 }
 .v-empty {
-  color: var(--color-text-dim);
+  color: var(--fg-muted);
   font-size: 13px;
 }
 
@@ -139,10 +148,10 @@
 .v-pv-item {
   position: relative;
   padding: 0;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--border-default);
   border-radius: 6px;
   overflow: hidden;
-  background: var(--color-bg-card);
+  background: var(--bg-subtle);
   cursor: pointer;
   aspect-ratio: 3 / 4;
 }
@@ -156,8 +165,8 @@
   position: absolute;
   right: 4px;
   bottom: 4px;
-  background: rgba(0, 0, 0, 0.65);
-  color: #fff;
+  background: var(--overlay);
+  color: var(--on-emphasis);
   font-size: 11px;
   padding: 1px 6px;
   border-radius: 4px;
@@ -167,7 +176,8 @@
   height: 100%;
   display: flex;
   flex-direction: column;
-  background: #101216;
+  background: var(--bg-inset);
+  position: relative;
 }
 .reader-fullscreen {
   height: 100vh;
@@ -177,23 +187,22 @@
   align-items: center;
   gap: 12px;
   padding: 8px 14px;
-  background: var(--color-bg-sidebar);
-  border-bottom: 1px solid var(--color-border);
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-default);
   font-size: 13px;
   flex-shrink: 0;
+  transition: opacity 0.18s ease;
 }
-.reader-toolbar select {
-  padding: 4px 8px;
-  background: var(--color-bg-card);
-  color: var(--color-text);
-  border: 1px solid var(--color-border);
-  border-radius: 6px;
+.reader-toolbar select { padding: 4px 8px; }
+.reader-toolbar button { padding: 5px 12px; }
+.reader-toolbar :is(select, button):enabled:hover {
+  background: var(--bg-hover);
+  border-color: var(--fg-muted);
 }
-.reader-toolbar button {
-  padding: 5px 12px;
-  border: 1px solid var(--color-border);
-  background: var(--color-bg-card);
-  color: var(--color-text);
+.reader-toolbar :is(select, button) {
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  color: var(--fg-default);
   border-radius: 6px;
   cursor: pointer;
 }
@@ -201,15 +210,15 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  color: var(--color-text-dim);
+  color: var(--fg-muted);
 }
 .reader-status {
   margin-left: auto;
-  color: var(--color-text-dim);
+  color: var(--fg-muted);
 }
 .reader-slider {
   width: 140px;
-  accent-color: var(--color-accent);
+  accent-color: var(--accent-fg);
 }
 .reader-viewport {
   flex: 1;
@@ -228,6 +237,7 @@
 .reader-vertical {
   display: block;
   align-items: stretch;
+  scrollbar-width: none;
 }
 .reader-img {
   max-width: 100%;
@@ -248,12 +258,12 @@
   bottom: 0;
   height: 3px;
   width: 100%;
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--bg-hover);
   z-index: 10;
 }
 .reader-progress div {
   height: 100%;
-  background: var(--color-accent);
+  background: var(--accent-emphasis);
 }
 
 
@@ -264,7 +274,7 @@
   left: 50%;
   transform: translate(-50%, -50%);
   text-align: center;
-  color: #8895a7;
+  color: var(--fg-muted);
   padding: 16px;
 }
 .reader-fail button {
@@ -272,9 +282,9 @@
   padding: 6px 16px;
   border-radius: 6px;
   cursor: pointer;
-  background: #2a2e35;
-  color: #e6e9ee;
-  border: 1px solid #3a3f47;
+  background: var(--bg-hover);
+  color: var(--fg-default);
+  border: 1px solid var(--border-default);
 }
 
 
@@ -283,8 +293,8 @@
 .reader-loading {
   width: 48px;
   height: 48px;
-  border: 4px solid rgba(91, 141, 239, 0.25);
-  border-top-color: var(--color-accent);
+  border: 4px solid var(--accent-soft);
+  border-top-color: var(--accent-fg);
   border-radius: 50%;
   animation: reader-spin 0.9s linear infinite;
 }
@@ -292,10 +302,14 @@
   width: 64px;
   height: 64px;
   margin: 40px auto;
-  border: 4px solid rgba(91, 141, 239, 0.25);
-  border-top-color: var(--color-accent);
+  border: 4px solid var(--accent-soft);
+  border-top-color: var(--accent-fg);
   border-radius: 50%;
   animation: reader-spin 0.9s linear infinite;
+}
+/* Hidden WebViews can keep compositor animations active. */
+.reader[data-background] :is(.reader-loading, .reader-loading-block) {
+  animation: none;
 }
 /* Determinate variant: an arc filled by `background` (conic-gradient) plus a
  * centered percentage. Shares the same size/radius as its spinner base but
@@ -312,7 +326,7 @@
   content: "";
   position: absolute;
   border-radius: 50%;
-  background: #101216;
+  background: var(--bg-inset);
 }
 .reader-loading.reader-loading-det::before,
 .reader-loading-block.reader-loading-det::before {
@@ -322,7 +336,7 @@
 .reader-loading-det span {
   position: relative;
   z-index: 1;
-  color: var(--color-text);
+  color: var(--fg-default);
   font-size: 12px;
 }
 @keyframes reader-spin {
@@ -335,7 +349,7 @@
 .reader-fail-block {
   margin: 40px auto;
   text-align: center;
-  color: #8895a7;
+  color: var(--fg-muted);
   padding: 16px;
 }
 .reader-fail-block p {
@@ -345,9 +359,9 @@
   padding: 6px 16px;
   border-radius: 6px;
   cursor: pointer;
-  background: #2a2e35;
-  color: #e6e9ee;
-  border: 1px solid #3a3f47;
+  background: var(--bg-hover);
+  color: var(--fg-default);
+  border: 1px solid var(--border-default);
 }
 /* Sentinel that triggers forward prefetch when the reader nears the bottom. */
 .reader-sentinel {
@@ -355,108 +369,27 @@
 }
 
 /* --- Reader optimization additions (2026-09) --- */
-.reader {
-  position: relative;
-}
 /* Hide the native vertical scrollbar in vertical mode; scrolling still works
  * via wheel / drag / keys and the continuous top slider. */
-.reader-vertical {
-  scrollbar-width: none;
-}
 .reader-vertical::-webkit-scrollbar {
   width: 0;
   height: 0;
   display: none;
 }
-/* Continuous seek slider (replaces page-index semantics in vertical mode). */
-.reader-slider-cont {
-  flex: 1;
-  min-width: 120px;
-  max-width: 360px;
-}
 /* Immersive toolbar: fade out while idling in fullscreen, back on hover / T. */
-.reader-toolbar {
-  transition: opacity 0.18s ease;
-}
 .reader-toolbar-hidden {
   opacity: 0;
   pointer-events: none;
 }
-/* Whole-gallery progress label (continuous scroll fraction in vertical). */
+/* Whole-gallery progress label (page fraction in vertical). */
 .reader-progress-label {
   position: absolute;
   right: 8px;
   bottom: 8px;
   font-size: 11px;
-  color: var(--color-text-dim);
+  color: var(--fg-muted);
   line-height: 1;
   pointer-events: none;
 }
-/* Vertical thumbnail quick-jump strip (lazy, collapsible). */
-.reader-thumbstrip {
-  position: absolute;
-  top: 52px;
-  right: 6px;
-  bottom: 14px;
-  width: 100px;
-  z-index: 12;
-  display: flex;
-  flex-direction: column;
-}
-.reader-thumb-toggle {
-  align-self: flex-end;
-  width: 22px;
-  height: 26px;
-  border: 1px solid var(--color-border);
-  border-radius: 6px 6px 0 0;
-  background: rgba(24, 28, 34, 0.85);
-  color: var(--color-text);
-  cursor: pointer;
-  font-size: 13px;
-  line-height: 1;
-}
-.reader-thumb-list {
-  flex: 1;
-  overflow-y: auto;
-  scrollbar-width: none;
-  background: rgba(24, 28, 34, 0.85);
-  border: 1px solid var(--color-border);
-  border-radius: 0 0 6px 6px;
-  padding: 6px;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px;
-  align-content: start;
-}
-.reader-thumb-list::-webkit-scrollbar {
-  width: 0;
-  display: none;
-}
-.reader-thumb {
-  border: 1px solid var(--color-border);
-  border-radius: 4px;
-  background: #1a1e24;
-  padding: 0;
-  overflow: hidden;
-  position: relative;
-  aspect-ratio: 3 / 4;
-  cursor: pointer;
-}
-.reader-thumb img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-.reader-thumb span {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--color-text-dim);
-  font-size: 10px;
-}
-.reader-thumb-cur {
-  outline: 2px solid var(--color-accent);
-}
+.v-feedback { height:24px; line-height:24px; color:var(--fg-muted); font-size:13px; overflow:auto; }
+.v-meta-list .v-dim { color:var(--fg-muted); }

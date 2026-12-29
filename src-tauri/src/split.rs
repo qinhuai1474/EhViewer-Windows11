@@ -412,16 +412,9 @@ pub(crate) async fn split_gallery(
         let status = if delete_original.unwrap_or(false) {
             match delete_verified(&dir, gid, &parts, &extensions) {
                 Ok(()) if gid == 0 => "原合集已删除",
-                Ok(()) => match db.get_download(gid) {
-                    Ok(Some(record)) if Path::new(&record.dir) == dir => {
-                        if db.delete_download(gid).is_err() {
-                            "原合集已删除，下载记录清理失败"
-                        } else {
-                            "原合集已删除"
-                        }
-                    }
-                    Err(_) => "原合集已删除，下载记录检查失败",
-                    _ => "原合集已删除",
+                Ok(()) => match db.removed_folder(gid, &dir, false) {
+                    Ok(()) => "原合集已删除",
+                    Err(_) => "原合集已删除，下载记录清理失败",
                 },
                 Err(reason) => reason,
             }

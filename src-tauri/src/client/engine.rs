@@ -1,23 +1,12 @@
 //! Port of SXJ `EhEngine`: high-level gallery operations used by Tauri commands.
 
-use std::sync::OnceLock;
-use std::sync::RwLock;
-
 use super::client;
-use super::config::EhConfig;
 use super::dns;
-use super::data::{GalleryDetail, GalleryInfo, GalleryListResult, OnlinePage, PreviewItem, GalleryToken};
+use super::data::{GalleryDetail, GalleryInfo, GalleryListResult, OnlinePage, PreviewItem};
 use super::err::{EhError, EhResult};
 use super::parser::{api, gallery_detail, gallery_list, gallery_page};
 use super::tags;
 use super::url;
-
-/// The active uconfig settings, mirroring the app-wide EhConfig singleton.
-static CONFIG: OnceLock<RwLock<EhConfig>> = OnceLock::new();
-
-pub fn config() -> &'static RwLock<EhConfig> {
-    CONFIG.get_or_init(|| RwLock::new(EhConfig::default()))
-}
 
 /// Applies site, session cookies, uconfig, proxy, custom host and the hosts
 /// override table to the shared HTTP client (mirrors the singleton settings of
@@ -25,13 +14,7 @@ pub fn config() -> &'static RwLock<EhConfig> {
 /// (DNS / proxy / hosts) take effect immediately.
 pub fn apply_settings(s: &crate::settings::Settings) {
     client::set_site(s.site);
-    client::set_session_cookies(
-        s.session_cookies
-            .iter()
-            .map(|c| (c.name.clone(), c.value.clone()))
-            .collect(),
-    );
-    client::set_extra_cookies(vec![("uconfig".to_string(), s.config.uconfig())]);
+    client::apply_cookies(s);
     client::apply_proxy(s.proxy_type, s.proxy_url.clone());
     client::apply_network(
         s.timeout_secs,
@@ -46,13 +29,6 @@ pub fn apply_settings(s: &crate::settings::Settings) {
     dns::apply_hosts_text(&s.hosts_override);
     url::set_image_host_allowlist(&s.image_host_allowlist);
     super::cooldown::select_route(s.site);
-}
-/// Refreshes the uconfig cookie on the client from the current settings.
-pub fn apply_uconfig() {
-    let cfg = config().read().unwrap();
-    client::set_extra_cookies(vec![
-        ("uconfig".to_string(), cfg.uconfig()),
-    ]);
 }
 
 /// Applies the configured thumbnail resolution to an optional URL.
@@ -86,14 +62,22 @@ fn credits_use_only_explicit_namespaces() {
 }
 
 /// Fetches a gallery list page and parses it.
-pub async fn get_gallery_list(url: &str) -> EhResult<GalleryListResult> {
-    apply_uconfig();
-    if site_switch_needed(&url) {
-        client::set_site(if super::url::url_host(url).as_deref() == Some("exhentai.org") { 1 } else { 0 });
-        super::cooldown::select_route(client::site());
-    }
+pub async fn get_gallery_list(url: &str, japanese: bool) -> EhResult<GalleryListResult> {
+    let site = match url::url_host(url).as_deref() {
+        Some("exhentai.org") => url::SITE_EX,
+        _ => url::SITE_E,
+    };
+    ensure_site(site);
     let body = client::get_text(url, None).await?;
     let mut result = gallery_list::parse(&body)?;
+    if japanese {
+        for batch in result.items.chunks_mut(25) {
+            // Metadata is optional. Keep the original list on API failure.
+            if fill_japanese_titles(site, batch).await.is_err() {
+                break;
+            }
+        }
+    }
     for item in result.items.iter_mut() {
         (item.artist, item.circle) = credits(item.tags.iter().filter_map(|t| t.split_once(':')));
         for tag in item.tags.iter_mut() {
@@ -106,19 +90,11 @@ pub async fn get_gallery_list(url: &str) -> EhResult<GalleryListResult> {
     Ok(result)
 }
 
-/// Detects whether the given URL implies an EX site switch.
-fn site_switch_needed(url: &str) -> bool {
-    let contains_ex = super::url::url_host(url).as_deref() == Some("exhentai.org");
-    (contains_ex as u8) != client::site()
-}
-
-/// Ensures the client is on `site` (0 = E, 1 = EX).
 fn ensure_site(site: u8) {
     if client::site() != site {
         client::set_site(site);
         super::cooldown::select_route(site);
     }
-    apply_uconfig();
 }
 
 /// Fetches a gallery detail page and parses it.
@@ -236,50 +212,14 @@ pub async fn resolve_online_token(
 }
 
 
-/// Fetches gallery metadata in bulk via the `gdata` API.
-pub async fn get_gallery_metadata(
-    site: u8,
-    pairs: Vec<(u64, String)>,
-) -> EhResult<Vec<GalleryInfo>> {
-    ensure_site(site);
+async fn fill_japanese_titles(site: u8, batch: &mut [GalleryInfo]) -> EhResult<()> {
+    let pairs: Vec<_> = batch.iter().map(|g| (g.gid, &g.token)).collect();
     let body = client::post_json(
         &url::api_url(site),
-        &serde_json::json!({
-            "method": "gdata",
-            "gidlist": pairs.iter().map(|(g, t)| serde_json::json!([g, t])).collect::<Vec<_>>(),
-            "namespace": 1,
-        }),
-    )
-    .await?;
-    let mut items = api::parse_gdata(&body)?;
-    for item in items.iter_mut() {
-        item.thumb = apply_thumb(item.thumb.take());
-    }
-    Ok(items)
+        &serde_json::json!({ "method": "gdata", "gidlist": pairs, "namespace": 1 }),
+    ).await?;
+    api::merge_japanese_titles(batch, &body)
 }
-
-/// Resolves a per-page token via the `showpage` API.
-pub async fn resolve_showpage(
-    site: u8,
-    gids: Vec<u64>,
-    page: u32,
-) -> EhResult<GalleryToken> {
-    ensure_site(site);
-    let body = client::post_json(
-        &url::api_url(site),
-        &serde_json::json!({
-            "method": "showpage",
-            "gidlist": gids.iter().map(|g| vec![*g]).collect::<Vec<_>>(),
-            "page": page + 1,
-        }),
-    )
-    .await?;
-    api::parse_showpage(&body)
-}
-
-
-
-
 
 #[cfg(test)]
 mod tests {

@@ -1,11 +1,13 @@
+import { Skeleton } from "../components/Skeleton";
 import { byName } from "../lib/nameOrder";
 import { DEFAULT_FILTERS, filterError, filteredCursor, OPTIONS, type Filters } from "../lib/galleryFilters";
-import { useSite } from "../lib/Site";
+import { useSitePreferences } from "../lib/Site";
 import { browserKey } from "../lib/session";
 import { useEffect, useRef, useState } from "react";
 import type { GalleryItem, GalleryListResult } from "../types";
 import { AS_SNAME, AS_STAGS, MODE_NORMAL, MODE_WHATS_HOT } from "../types";
-import { buildListUrl, downloadList, getGalleryList, onDownloadChanged } from "../lib/api";
+import { watchDownloads } from "../lib/watchDownloads";
+import { buildListUrl, queuedGalleryIds, getGalleryList, onDownloadChanged } from "../lib/api";
 import { GalleryGrid } from "./GalleryGrid";
 import { Pagination } from "./Pagination";
 import "./browser.css";
@@ -48,7 +50,7 @@ interface SavedState {
   filters: Filters;
   base: string;
   page: number;
-  data: GalleryListResult | null;
+  data: (GalleryListResult & { japanese: boolean; href?: string }) | null;
   scrollTop: number;
 }
 const SAVED: Partial<Record<string, SavedState>> = {};
@@ -80,7 +82,7 @@ function setContentY(y: number) {
 }
 
 export function GalleryBrowser({ showSearch, onOpen }: Props) {
-  const site = useSite();
+  const { site, showJpn } = useSitePreferences();
   const cacheKey = browserKey(site, showSearch);
   const saved = SAVED[cacheKey];
   const request = useRef(0);
@@ -102,8 +104,8 @@ export function GalleryBrowser({ showSearch, onOpen }: Props) {
     setDraft(prev => ({ ...prev, ...patch }));
   };
   const [page, setPage] = useState(saved?.page ?? 0);
-  const [data, setData] = useState<GalleryListResult | null>(saved?.data ?? null);
-  const [loading, setLoading] = useState(false);
+  const [data, setData] = useState<SavedState["data"]>(saved?.data ?? null);
+  const [loading, setLoading] = useState(!saved?.data);
   const [error, setError] = useState<string | null>(null);
 
   const [history, setHistory] = useState<string[]>(loadHistory);
@@ -133,11 +135,28 @@ export function GalleryBrowser({ showSearch, onOpen }: Props) {
       });
       if (id !== request.current) return;
       const result = await getGalleryList(url);
+      if (!showSearch) {
+        const baseUrl = new URL(url);
+        const seen = new Set([baseUrl.href]);
+        const items = new Map(result.items.map(item => [item.gid, item]));
+        let next = result.nav.next;
+        while (next && id === request.current) {
+          const link = new URL(next, baseUrl);
+          if (link.origin !== baseUrl.origin || link.pathname !== baseUrl.pathname || seen.has(link.href)) break;
+          seen.add(link.href);
+          const more = await getGalleryList(link.href);
+          const before = items.size;
+          for (const item of more.items) items.set(item.gid, item);
+          if (items.size === before) break;
+          next = more.nav.next;
+        }
+        result.items = [...items.values()];
+      }
       if (id !== request.current) return;
       if (!href) base.current = url;
       setFilters(active);
       setResultKeyword(kw.trim());
-      setData(result);
+      setData({ ...result, japanese: showJpn, href });
       setPage(targetPage);
       setContentY(0);
     } catch (e) {
@@ -148,12 +167,13 @@ export function GalleryBrowser({ showSearch, onOpen }: Props) {
   };
 
   useEffect(() => {
-    if (!saved?.data) void load(0, keyword);
+    if (!data) void load(0, keyword);
+    else if (data.japanese !== showJpn) void load(page, resultKeyword, filters, data.href);
     return () => {
       clearTimeout(typing.current);
       request.current++;
     };
-  }, [cacheKey]);
+  }, [cacheKey, showJpn]);
 
   // Track the live scroll position of the list so it can be restored on return.
   useEffect(() => {
@@ -176,27 +196,9 @@ export function GalleryBrowser({ showSearch, onOpen }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Seed + keep the set of queued gallery gids.
-  useEffect(() => {
-    let alive = true;
-    let un: (() => void) | undefined;
-    downloadList()
-      .then((list) => alive && setDownloaded(new Set(list.filter(i => i.state !== "finished").map((i) => i.gid))))
-      .catch(() => {});
-    onDownloadChanged((payload) => {
-      if (Array.isArray(payload)) {
-        if (alive) setDownloaded(new Set(payload.filter(i => i.state !== "finished").map((i) => i.gid)));
-      } else {
-        downloadList()
-          .then((list) => alive && setDownloaded(new Set(list.filter(i => i.state !== "finished").map((i) => i.gid))))
-          .catch(() => {});
-      }
-    }).then((fn) => (un = fn));
-    return () => {
-      alive = false;
-      un?.();
-    };
-  }, []);
+  useEffect(() => watchDownloads(onDownloadChanged, queuedGalleryIds,
+    ids => setDownloaded(new Set(ids)),
+  ), []);
 
   // Persist the latest browse state (incl. scroll) so it survives unmount.
   useEffect(() => {
@@ -353,7 +355,7 @@ export function GalleryBrowser({ showSearch, onOpen }: Props) {
               ))}
             </div>
             <div className="filter-row">
-              <span>忽略站点默认过滤</span>
+              <span>不使用网站默认筛选</span>
               {OPTIONS.slice(2).map(([label, bit]) => (
                 <label key={bit} className="filter-check">
                   <input type="checkbox" checked={!!(draft.flags & bit)}
@@ -365,12 +367,12 @@ export function GalleryBrowser({ showSearch, onOpen }: Props) {
             <div className="filter-row">
               <button type="submit" disabled={!!problem}>应用</button>
               <button type="button" onClick={reset}>重置筛选</button>
-              {!!draft.flags && !keyword.trim() && <span>部分选项需配合关键词使用</span>}
+              {!!draft.flags && !keyword.trim() && <span>输入关键词后，部分筛选才会生效</span>}
             </div>
           </details>
         </form>
       ) : (
-        <div className="browser-title">热门画廊</div>
+        <div className="page-title">热门画廊</div>
       )}
 
       {error ? (
@@ -379,13 +381,13 @@ export function GalleryBrowser({ showSearch, onOpen }: Props) {
           <button onClick={() => retry.current()}>重试</button>
         </div>
       ) : loading ? (
-        <div className="state">加载中…</div>
+        <Skeleton view="gallery" count={data?.items.length || 20} />
       ) : !data?.items?.length ? (
         <div className="state">没有结果</div>
       ) : (
         <>
           <GalleryGrid items={data.items} onOpen={(it) => onOpen?.(it)} downloadedGids={downloaded} />
-          <Pagination nav={data.nav} page={page} onPage={p => void load(p)} onHref={(href, p) => void load(p, resultKeyword, filters, href)} />
+          {showSearch && <Pagination nav={data.nav} page={page} onPage={p => void load(p)} onHref={(href, p) => void load(p, resultKeyword, filters, href)} />}
         </>
       )}
       {!showSearch && (
@@ -394,8 +396,8 @@ export function GalleryBrowser({ showSearch, onOpen }: Props) {
           className="browser-refresh"
           onClick={refreshPopular}
           disabled={loading}
-          aria-label="刷新热门画廊并返回第一页"
-          title="刷新并返回第一页"
+          aria-label="刷新热门画廊"
+          title="刷新热门画廊"
         >
           <span aria-hidden="true">↻</span>
           刷新

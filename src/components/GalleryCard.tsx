@@ -1,4 +1,5 @@
-import { useSite } from "../lib/Site";
+import { Modal } from "./Modal";
+import { useSitePreferences } from "../lib/Site";
 import { galleryUrl } from "../lib/session";
 import { useState } from "react";
 import type { GalleryItem } from "../types";
@@ -15,7 +16,7 @@ interface Props {
 }
 
 export function GalleryCard({ item, onClick, previouslyDownloaded, queued = false }: Props) {
-  const site = useSite();
+  const { site, showJpn } = useSitePreferences();
   const cat = item.category || "unknown";
   // Quick-download feedback: idle | busy | done | error.
   const [dl, setDl] = useState<"idle" | "busy" | "done" | "error">("idle");
@@ -25,6 +26,7 @@ export function GalleryCard({ item, onClick, previouslyDownloaded, queued = fals
   const runQuickDownload = () => {
     // Already queued: open the remove-from-queue confirm instead.
     if (queued) {
+      setErase(false);
       setDeleteOpen(true);
       return;
     }
@@ -57,29 +59,19 @@ export function GalleryCard({ item, onClick, previouslyDownloaded, queued = fals
     }
   };
 
-  const dlClass = [
-    "gcard-dl",
-    queued ? "gcard-dl--queued" : "",
-    dl === "done" || dl === "error" ? "gcard-dl--text" : "",
-    dl === "done" ? "gcard-dl--done" : "",
-    dl === "error" ? "gcard-dl--error" : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
-
-  const label = queued
-    ? "点击移除下载"
-    : dl === "done"
-      ? "✓ 已加入"
-      : dl === "error"
-        ? "失败"
-        : "快捷下载";
+  const downloaded = previouslyDownloaded && dl === "idle";
+  const checked = queued || downloaded || dl === "done";
+  const label = queued ? "点击移除下载"
+    : downloaded ? "已下载，点击重新下载"
+    : dl === "done" ? "已加入下载队列"
+    : dl === "error" ? "加入下载失败"
+    : dl === "busy" ? "正在加入下载队列" : "快捷下载";
 
   return (
     <>
       <button type="button" className={previouslyDownloaded ? "gcard gcard-marked" : "gcard"} onClick={() => onClick(item)}>
       <div className="gcard-thumb">
-        {previouslyDownloaded && <span className="gcard-marker">✓ 已下载</span>}
+        {previouslyDownloaded && <span className="gcard-marker">已下载</span>}
         {item.thumb ? (
           <RemoteImg url={item.thumb} alt="" loading="lazy" />
         ) : (
@@ -90,28 +82,26 @@ export function GalleryCard({ item, onClick, previouslyDownloaded, queued = fals
           tabIndex={0}
           title={label}
           aria-label={label}
-          className={dlClass}
+          className={checked ? "gcard-dl gcard-dl--checked" : dl === "error" ? "gcard-dl gcard-dl--error" : "gcard-dl"}
           onClick={quickDownload}
           onKeyDown={quickDownloadKey}
         >
-          {queued ? (
+          {checked ? (
             <svg
-              width="14"
-              height="14"
+              width="18"
+              height="18"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
-              strokeWidth="2.4"
+              strokeWidth="3"
               strokeLinecap="round"
               strokeLinejoin="round"
               aria-hidden="true"
             >
               <path d="M5 13l4 4 10-10" />
             </svg>
-          ) : dl === "done" ? (
-            "✓ 已加入"
           ) : dl === "error" ? (
-            "失败"
+            <strong aria-hidden="true">!</strong>
           ) : (
             <svg
               width="14"
@@ -133,7 +123,7 @@ export function GalleryCard({ item, onClick, previouslyDownloaded, queued = fals
       </div>
       <div className="gcard-body">
         <span className={`gcard-cat cat-${cat}`}>{cat}</span>
-        <h3 className="gcard-title">{item.title}</h3>
+        <h3 className="gcard-title">{(showJpn && item.titleJpn?.trim()) || item.title}</h3>
         <div className="gcard-meta">
           <span>{formatRating(item.rating)}</span>
           {item.uploader ? <span>· {item.uploader}</span> : null}
@@ -176,21 +166,18 @@ function DlConfirm({
 }) {
   if (!open) return null;
   return (
-    <div className="gdl-backdrop" onMouseDown={onClose}>
-      <div className="gdl-modal" onMouseDown={(e) => e.stopPropagation()}>
-        <div className="gdl-modal-title">移除下载</div>
-        <p className="gdl-hint">确认后将从下载队列移除该画廊；勾选下方选项可一并删除已下载文件。</p>
-        <div className="gdl-delete-erase">
-          <label>
-            <input type="checkbox" checked={erase} onChange={(e) => onErase(e.target.checked)} />
-            同时删除已下载文件
-          </label>
-        </div>
-        <div className="gdl-actions">
-          <button onClick={onClose}>取消</button>
-          <button className="gdl-confirm" onClick={onConfirm}>确认</button>
+    <Modal title="移除下载" className="dl-modal gdl-modal" onClose={onClose}>
+      <div className="dl-modal-title">移除下载</div>
+      <div className="dl-delete-footer">
+        <label className="dl-delete-erase">
+          <input type="checkbox" checked={erase} onChange={e => onErase(e.target.checked)} />
+          同时删除已下载文件
+        </label>
+        <div className="dl-delete-actions">
+          <button data-initial-focus onClick={onClose}>取消</button>
+          <button className="danger" onClick={onConfirm}>{erase ? "删除记录和文件" : "移除记录"}</button>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }

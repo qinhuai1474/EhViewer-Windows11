@@ -27,20 +27,21 @@ export function RemoteThumb({ url, alt, className, loading, x, y, w, h }: Remote
       alignItems: "center",
       justifyContent: "center",
       boxSizing: "border-box",
-      border: "1px dashed rgba(128,128,128,.5)",
+      border: "1px dashed var(--border-default)",
       borderRadius: 4,
-      color: "var(--text-secondary, #9aa0a6)",
+      color: "var(--fg-muted)",
       fontSize: 11,
       cursor: "pointer",
     };
     return (
-      <div ref={observe} className={className} style={style} title={error} onClick={retry} role="button">
+      <div ref={observe} className={className} style={style} title={error} onClick={e => { e.stopPropagation(); retry(); }} role="button">
         加载失败 · 重试
       </div>
     );
   }
 
-  const crop = src && x !== undefined && w && h;
+  if (!src) return <div ref={observe} className="remote-pending" aria-label="加载中" />;
+  const crop = x !== undefined && w && h;
   if (crop) {
     const style: CSSProperties = {
       width: w,

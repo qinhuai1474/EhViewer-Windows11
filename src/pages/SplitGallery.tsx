@@ -1,3 +1,4 @@
+import { Skeleton } from "../components/Skeleton";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -6,7 +7,6 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import "./split.css";
 
 type Part = { start: number; name: string };
-const colors = ["#77a8fc", "#77daca", "#a6afff", "#e9bb80", "#bc9aef"];
 const pad = (n: number) => String(n).padStart(2, "0");
 const valid = (starts: number[], total: number) => starts[0] === 1 &&
   starts.every((n, i) => Number.isInteger(n) && n <= total && n > (starts[i - 1] ?? 0));
@@ -46,7 +46,7 @@ export function SplitPicker({back, merge}: {back: () => void; merge: boolean}) {
         <input style={{flex:1}} autoComplete="off" spellCheck={false} placeholder="搜索文件夹" value={query} onChange={e=>setQuery(e.target.value)}/>
         <small>{rows.length} 项</small>
       </div>
-      {status || !rows.length ? <p className="group dim">{status || "未找到可拆分的画廊"}</p> :
+      {status === "扫描中…" ? <Skeleton view="folders" /> : status || !rows.length ? <p className="group dim">{status || "未找到可拆分的画廊"}</p> :
         rows.map(item=><button key={item.folder} className="split-source" onClick={()=>setCurrent(item)}>
           <span>{item.folder}</span><small>{item.total} 页　›</small>
         </button>)}
@@ -99,17 +99,16 @@ function SplitGallery({item, back}: {item: Source; back: () => void}) {
     } catch (e) { fail(String(e)); }
     finally { setBusy(false); }
   };
-  const color = (i: number) => colors[i % colors.length];
   const last = starts[starts.length-1];
-  return <div className="split-ui">
+  return <div className="split-ui split-editor">
     <header><button disabled={busy} onClick={back}>← 选择画廊</button><h1>画廊拆分</h1>
       <button className="push" disabled={busy || (!!output && deleteOriginal)} onClick={() => {
         setParts([{start: 1, name: title}]); select(0); setOutput("");
       }}>重置</button></header>
     <div className="hero flex">
-      <div style={{minWidth:0}}><h3>{folder}</h3><p className="ok">✓ 已下载</p></div>
+      <div style={{minWidth:0}}><h3>{folder}</h3></div>
       <div className="stat push"><b>{total.toLocaleString()}</b><small>原始页数</small></div>
-      <span>→</span><div className="stat"><b style={{color:"var(--blue)"}}>{parts.length}</b><small>拆分卷数</small></div>
+      <span>→</span><div className="stat"><b style={{color:"var(--accent-fg)"}}>{parts.length}</b><small>拆分卷数</small></div>
     </div>
     <fieldset disabled={busy || (!!output && deleteOriginal)} className="cols">
       <section><div className="head"><h2>自定义分卷</h2>
@@ -118,7 +117,7 @@ function SplitGallery({item, back}: {item: Source; back: () => void}) {
         }}>批量输入</button></div>
         <div className="group"><label>各卷起始页</label>
           <div id="cuts">{parts.map((p,i) => <div key={i} className="cut">
-            <span><i className="dot" style={{background:color(i)}}/>{pad(i+1)}</span>
+            <span>{pad(i+1)}</span>
             <input aria-label={`第${i+1}卷起始页`} disabled={!i} type="number" min={1} max={total}
               value={p.start || ""} onFocus={() => select(i)} onChange={e => update(i,{start:Number(e.target.value)})}/>
             {i>0 && <button className="plain" title="移除此分卷" onClick={() => {
@@ -133,12 +132,12 @@ function SplitGallery({item, back}: {item: Source; back: () => void}) {
       </section>
       <section><div className="head"><h2>拆分预览</h2><small className="push">{total} 页</small></div>
         <div className="map"><div className="bar">{good && parts.map((p,i)=>
-          <button key={i} className={index===i?"sel":""} title={p.start+" – "+end(i)} style={{background:color(i),flex:end(i)-p.start+1}}
+          <button key={i} className={index===i?"sel":""} title={p.start+" – "+end(i)} style={{flex:end(i)-p.start+1}}
             onClick={()=>{select(i);document.querySelectorAll(".split-ui tbody tr")[i]?.scrollIntoView({block:"nearest"});}}>
             {(end(i)-p.start+1)/total>0.08 && pad(i+1)}</button>)}</div></div>
         <div className="table"><table><thead><tr><th>卷</th><th>原始页码</th><th>页数</th><th>文件夹名称</th></tr></thead>
           <tbody>{parts.map((p,i)=><tr key={i} className={i===index?"chosen":""} onClick={()=>select(i)}>
-            <td><i className="dot" style={{background:color(i)}}/>{pad(i+1)}</td>
+            <td>{pad(i+1)}</td>
             <td>{good?p.start+" – "+end(i):"—"}</td><td>{good?end(i)-p.start+1:"—"}</td>
             <td><input aria-label={`第${i+1}卷名称`} value={p.name} onFocus={()=>select(i)} onChange={e=>update(i,{name:e.target.value})}/></td>
           </tr>)}</tbody></table></div>
@@ -158,13 +157,13 @@ function SplitGallery({item, back}: {item: Source; back: () => void}) {
       </>}
       <span className={error||warning?"warn":output?"ok":"dim"}>{error||warning||(output?message:busy?"正在拆分…":"")}</span>
       {output ? <button className="primary push" onClick={()=>revealItemInDir(output).catch(()=>fail("请在原合集同级目录查看"))}>查看分卷</button> :
-        <button className="primary push" disabled={busy||!!warning||parts.length<2} onClick={()=>confirm.current?.showModal()}>拆分为 {parts.length} 卷</button>}
+        <button className="primary push" disabled={busy||!!warning||parts.length<2} onClick={()=>deleteOriginal ? confirm.current?.showModal() : submit()}>拆分为 {parts.length} 卷</button>}
     </footer>
     <dialog ref={dialog} className="pick-dialog" onClose={()=>setShowThumbs(false)}>
       <h2>批量输入起始页</h2>
       {showThumbs && <ThumbPicker item={item} pages={parsed} change={values=>setBulk(values.join(", "))}/>}
       <textarea className="wide" rows={2} value={bulk} placeholder="1, 186, 413" onChange={e=>setBulk(e.target.value)}/>
-      {!valid(parsed,total)&&<small className="warn">从 1 开始，按升序填写</small>}
+      <small className="warn pick-error" role="status">{!valid(parsed,total) && "从 1 开始，按升序填写"}</small>
       <footer><button className="push" onClick={()=>dialog.current?.close()}>取消</button>
         <button className="primary" disabled={!valid(parsed,total)} onClick={()=>{
           const old=new Map(parts.map(p=>[p.start,p.name]));
@@ -174,7 +173,7 @@ function SplitGallery({item, back}: {item: Source; back: () => void}) {
     <dialog ref={confirm}><h2>确认拆分</h2><p>{total} 张图片 · 保存至「{label}」，与原合集同级</p>
       <div id="tree">{parts.map((p,i)=>p.name+"　·　"+(end(i)-p.start+1)+" 页").join("\n")}</div>
       {deleteOriginal && <p className="warn">拆分成功后删除原合集（不可恢复）</p>}
-      <footer><button className="push" onClick={()=>confirm.current?.close()}>返回</button><button className="primary" style={deleteOriginal?{background:"#aa3434",color:"white"}:undefined} onClick={submit}>{deleteOriginal?"拆分并删除原合集":"确认拆分"}</button></footer>
+      <footer><button className="push" onClick={()=>confirm.current?.close()}>返回</button><button className="primary" style={deleteOriginal?{background:"var(--danger-emphasis)",color:"var(--on-emphasis)"}:undefined} onClick={submit}>{deleteOriginal?"拆分并删除原合集":"确认拆分"}</button></footer>
     </dialog>
   </div>;
 }
@@ -192,6 +191,39 @@ function ThumbPicker({item, pages, change}: {
   const ok = valid(pages, total);
   const selected = new Set(pages);
   const grid = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const panel = grid.current?.closest("dialog");
+    if (!panel) return;
+    // A selected thumbnail is unmounted on paging, so key events may target the document.
+    panel.focus({ preventScroll: true });
+    const turn = (step: number) => {
+      const last = Math.floor((total - 1) / batchSize) * batchSize;
+      setOffset(current => Math.min(last, Math.max(0, current + step * batchSize)));
+    };
+    const editing = (target: EventTarget | null) =>
+      target instanceof Element && !!target.closest("input, textarea, select, [contenteditable]");
+    const keydown = (e: KeyboardEvent) => {
+      if (!panel.open || e.altKey || e.ctrlKey || e.metaKey || e.isComposing || editing(e.target)) return;
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      e.preventDefault();
+      if (!e.repeat) turn(e.key === "ArrowRight" ? 1 : -1);
+    };
+    let lastWheel = -Infinity;
+    const wheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey || !e.deltaY || editing(e.target)) return;
+      e.preventDefault();
+      if (e.timeStamp - lastWheel < 180) return;
+      lastWheel = e.timeStamp;
+      turn(Math.sign(e.deltaY));
+    };
+    document.addEventListener("keydown", keydown);
+    panel.addEventListener("wheel", wheel, { passive: false });
+    return () => {
+      document.removeEventListener("keydown", keydown);
+      panel.removeEventListener("wheel", wheel);
+    };
+  }, [total]);
 
   useEffect(() => {
     let next = offset + 1, active = true;
@@ -223,7 +255,7 @@ function ThumbPicker({item, pages, change}: {
 
   return <>
     <div className="pick-nav">
-      <small>{offset+1}–{end} / {total}</small>
+      <small aria-live="polite">{offset+1}–{end} / {total}</small>
       <button disabled={!offset} onClick={()=>setOffset(offset-batchSize)}>上一组</button>
       <button disabled={end===total} onClick={()=>setOffset(end)}>下一组</button>
       <input type="number" aria-label="跳至页码" placeholder="页码" min={1} max={total}
@@ -318,7 +350,6 @@ function MergeGallery({back, rows, labels, label, query, status, setLabel, setQu
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [output, setOutput] = useState("");
-  const confirm = useRef<HTMLDialogElement>(null);
   const order = new Map(selected.map((s, i) => [s.folder, i + 1]));
   let total = 0;
   const ranges = selected.map(item => {
@@ -344,7 +375,6 @@ function MergeGallery({back, rows, labels, label, query, status, setLabel, setQu
     update(next);
   };
   const submit = async () => {
-    confirm.current?.close();
     setBusy(true);
     setError("");
     try {
@@ -368,7 +398,7 @@ function MergeGallery({back, rows, labels, label, query, status, setLabel, setQu
           <input style={{flex:1}} autoComplete="off" spellCheck={false} placeholder="搜索文件夹" value={query} onChange={e=>setQuery(e.target.value)} />
         </div>
         <div className="merge-list">
-          {status || !rows.length ? <p className="group dim">{status || "未找到可合并的文件夹"}</p> :
+          {status === "扫描中…" ? <Skeleton view="folders" /> : status || !rows.length ? <p className="group dim">{status || "未找到可合并的文件夹"}</p> :
             rows.map(item => <button key={item.folder} disabled={busy} className="split-source"
               aria-pressed={order.has(item.folder)} onClick={() => toggle(item)}>
               <b className="tag">{order.get(item.folder) ?? "＋"}</b>
@@ -400,16 +430,11 @@ function MergeGallery({back, rows, labels, label, query, status, setLabel, setQu
         onChange={e=>{setName(e.target.value);setError("");setOutput("");}} />
       <small>保存至「{label}」 · 保留原文件夹</small>
       {output ? <button className="primary" onClick={()=>revealItemInDir(output).catch(()=>setError("请在同级目录查看合集"))}>查看合集</button> :
-        <button className="primary" disabled={busy || selected.length < 2 || !name.trim()} onClick={()=>confirm.current?.showModal()}>
+        <button className="primary" disabled={busy || selected.length < 2 || !name.trim()} onClick={submit}>
           {busy ? "合并中…" : "合并"}
         </button>}
       {(error || output) && <p role="status">{error || "已合并，共 " + total + " 页"}</p>}
     </footer>
-    <dialog ref={confirm}><h2>确认合并</h2>
-      <p>{selected.length} 个文件夹 · {total} 页 · 保留原文件夹</p>
-      <p style={{overflowWrap:"anywhere"}}>{label} / {name}</p>
-      <footer><button className="push" onClick={()=>confirm.current?.close()}>返回</button>
-        <button className="primary" onClick={submit}>确认合并</button></footer>
-    </dialog>
+
   </div>;
 }

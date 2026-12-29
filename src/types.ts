@@ -49,12 +49,8 @@ export interface ListUrlParams {
 
 // ListUrlBuilder modes (mirrors Rust).
 export const MODE_NORMAL = 0;
-export const MODE_UPLOADER = 1;
-export const MODE_TAG = 2;
 export const MODE_WHATS_HOT = 3;
-export const MODE_FILTER = 6;
 
 // AdvanceSearchTable flags.
 export const AS_SNAME = 0x1;
 export const AS_STAGS = 0x2;
-export const AS_SDESC = 0x4;

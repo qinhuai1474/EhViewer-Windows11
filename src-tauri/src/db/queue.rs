@@ -154,6 +154,17 @@ impl Db {
         }
         Ok(())
     }
+    // Forget only the removed location. Historical download reminders survive.
+    pub(crate) fn removed_folder(&self, gid: u64, path: &Path, explicit_delete: bool) -> Result<()> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("UPDATE downloaded_history SET folder='' WHERE gid=?1 AND folder=?2",
+            params![gid, relative(path)])?;
+        tx.execute("DELETE FROM downloads WHERE gid=?1 AND ((dir=?2 AND (state=3 OR ?3)) OR (dir='' AND ?3))",
+            params![gid, path.to_string_lossy(), explicit_delete])?;
+        tx.commit()
+    }
+
     pub fn renamed(&self, gid: u64, path: &Path) -> Result<()> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction()?;
@@ -166,6 +177,25 @@ impl Db {
         tx.execute("DELETE FROM downloads WHERE gid=?1", [gid])?;
         tx.commit()
     }
+}
+
+#[test]
+fn deleted_folder_retains_history_and_protects_new_task() {
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    let dir = Path::new("root/label/title");
+    db.conn.lock().unwrap().execute("INSERT INTO downloads(gid,token,total,dir) VALUES(9,'x',4,?1)", [dir.to_string_lossy()]).unwrap();
+    db.finish_download(9).unwrap();
+    let folder = || db.conn.lock().unwrap().query_row("SELECT folder FROM downloaded_history WHERE gid=9", [], |row| row.get::<_, String>(0)).unwrap();
+    db.removed_folder(9, Path::new("root/label/other"), false).unwrap();
+    assert_eq!(folder(), relative(dir));
+    assert!(db.get_download(9).unwrap().is_some());
+    db.removed_folder(9, dir, false).unwrap();
+    assert_eq!(folder(), "");
+    assert_eq!(db.history_hits(vec![9]).unwrap(), [9]);
+    assert!(db.get_download(9).unwrap().is_none());
+    db.conn.lock().unwrap().execute("INSERT INTO downloads(gid,token,total,state) VALUES(9,'x',4,1)", []).unwrap();
+    db.removed_folder(9, dir, false).unwrap();
+    assert!(db.get_download(9).unwrap().is_some());
 }
 
 #[test]

@@ -162,17 +162,26 @@ export function downloadRelabel(gid: number, label: string): Promise<void> {
 }
 
 export function downloadList(): Promise<DownloadItem[]> {
-  if (import.meta.env.DEV && isMock()) return Promise.resolve(fixtureDownloads());
+  if (import.meta.env.DEV && isMock()) return Promise.resolve(mockLoad().map(item => ({ ...item })));
   return invoke<DownloadItem[]>("download_list");
 }
 
-/** A full download list, or a sparse `{ gid }` signal that a gallery changed. */
-export type DownloadChanged = DownloadItem[] | { gid: number };
+export function queuedGalleryIds(): Promise<number[]> {
+  if (import.meta.env.DEV && isMock()) return Promise.resolve(mockLoad().filter(i => i.state !== "finished").map(i => i.gid));
+  return invoke<number[]>("queued_gallery_ids");
+}
 
-/** Subscribes to download changes: a full list, or a `{ gid }` change signal. */
-export function onDownloadChanged(cb: (payload: DownloadChanged) => void): Promise<UnlistenFn> {
-  if (import.meta.env.DEV && isMock()) return Promise.resolve(() => undefined);
-  return listen<DownloadChanged>("download-changed", (e) => cb(e.payload));
+export function hasLocalDownload(gid: number): Promise<boolean> {
+  if (import.meta.env.DEV && isMock()) return Promise.resolve(mockLoad().some(i => i.gid === gid && i.complete > 0));
+  return invoke<boolean>("has_local_download", { gid });
+}
+
+export function onDownloadChanged(cb: () => void): Promise<UnlistenFn> {
+  if (import.meta.env.DEV && isMock()) {
+    mockListeners.add(cb);
+    return Promise.resolve(() => { mockListeners.delete(cb); });
+  }
+  return listen("download-changed", cb);
 }
 
 /** Subscribes to per-page download progress. */
@@ -188,6 +197,7 @@ export function importTagTranslation(path: string): Promise<{ count: number; pat
 }
 
 // Mock-mode helpers (mutate an in-memory mirror so the Downloads page stays usable).
+const mockListeners = new Set<() => void>();
 let mockStore: DownloadItem[] | null = null;
 
 function mockLoad(): DownloadItem[] {
@@ -195,7 +205,7 @@ function mockLoad(): DownloadItem[] {
   return mockStore;
 }
 
-async function mockToggle(gid: number, title: string, state: string, thumb = ""): Promise<void> {
+async function mockToggle(gid: number, title: string, state: DownloadItem["state"], thumb = ""): Promise<void> {
   const items = mockLoad();
   const existing = items.find((i) => i.gid === gid);
   if (existing) {
@@ -209,21 +219,22 @@ async function mockToggle(gid: number, title: string, state: string, thumb = "")
       state,
       total: 24,
       complete: 0,
-      dir: "",
       url: "",
       thumb,
     });
   }
+  mockListeners.forEach(refresh => refresh());
 }
 
 async function mockDelete(gid: number): Promise<void> {
-  mockLoad();
-  mockStore = (mockStore ?? []).filter((i) => i.gid !== gid);
+  mockStore = mockLoad().filter((i) => i.gid !== gid);
+  mockListeners.forEach(refresh => refresh());
 }
 
 async function mockRelabel(gid: number, label: string): Promise<void> {
   const it = mockLoad().find((i) => i.gid === gid);
   if (it) it.label = label;
+  mockListeners.forEach(refresh => refresh());
 }
 
 // ----- settings -----

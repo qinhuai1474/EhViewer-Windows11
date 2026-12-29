@@ -1,6 +1,6 @@
 [package]
 name = "ehviewer-windows11"
-version = "0.2.4"
+version = "0.2.5"
 description = "EhViewer for Windows 11 (Tauri)"
 authors = ["EhViewer for Windows 11 contributors"]
 edition = "2021"
@@ -36,6 +36,7 @@ futures-util = "0.3"
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.38.2"
 windows-core = "0.61.2"
+windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Dwm"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }

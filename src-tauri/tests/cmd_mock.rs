@@ -83,7 +83,7 @@ fn get_gallery_list_returns_json() {
     let _guard = isolate_client();
     let (addr, rx) = serve_once();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let result = rt.block_on(async { ehviewer_windows11_lib::client::engine::get_gallery_list(&addr).await })
+    let result = rt.block_on(async { ehviewer_windows11_lib::client::engine::get_gallery_list(&addr, false).await })
         .expect("get_gallery_list");
     assert_eq!(result.items.len(), 1);
     assert_eq!(result.items[0].gid, 555);

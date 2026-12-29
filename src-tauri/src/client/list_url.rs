@@ -3,7 +3,7 @@
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use serde::Deserialize;
 
-use super::config::{CAT_ALL, EhConfig};
+use super::config::CAT_ALL;
 use super::url;
 
 pub const MODE_NORMAL: u8 = 0;
@@ -106,15 +106,6 @@ fn join_query(pairs: &[(&str, String)]) -> String {
 }
 
 impl ListQuery {
-    /// Configures defaults used by the real SXJ builder (e.g. advance search flags).
-    pub fn with_config(self, cfg: &EhConfig) -> Self {
-        if self.category == 0 {
-            // Merge in default categories (stored as excluded bitmask on the site).
-            let _ = cfg;
-        }
-        self
-    }
-
     /// Builds the full list URL for the active mode.
     pub fn build(&self) -> String {
         match self.mode {

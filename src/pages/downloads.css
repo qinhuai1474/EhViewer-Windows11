@@ -18,13 +18,14 @@
 }
 .dl-scroll > * { flex-shrink: 0; }
 
-.dl-rate { margin-left: auto; font-variant-numeric: tabular-nums; }
+.dl-rate { margin-left: auto; font-variant-numeric: tabular-nums; min-height: 18px; }
 .dl-stats {
   flex-wrap: wrap;
   display: flex;
-  gap: 18px;
-  color: var(--color-text-dim);
-  font-size: 13px;
+  gap: 10px;
+  align-items: center;
+  color: var(--fg-muted);
+  font-size: 13px; min-height: 30px;
 }
 
 .dl-toolbar {
@@ -46,36 +47,36 @@
   align-items: center;
   gap: 6px;
   padding: 5px 12px;
-  border: 1px solid var(--color-border);
-  background: var(--color-bg-card);
-  color: var(--color-text);
-  border-radius: 14px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--fg-default);
+  border-radius: 16px;
   cursor: pointer;
   font-size: 13px;
 }
 
 .dl-label.active {
-  border-color: var(--color-accent);
-  background: rgba(91, 141, 239, 0.16);
+  border-color: var(--accent-fg);
+  background: var(--accent-soft);
 }
 
 .dl-count {
-  color: var(--color-text-dim);
+  color: var(--fg-muted);
   font-size: 12px;
 }
 
 .dl-search {
   flex: 0 0 260px;
   padding: 7px 12px;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--border-default);
   border-radius: 8px;
-  background: var(--color-bg-card);
-  color: var(--color-text);
+  background: var(--bg-canvas);
+  color: var(--fg-default);
   outline: none;
 }
 
 .dl-search:focus {
-  border-color: var(--color-accent);
+  border-color: var(--fg-muted);
 }
 
 .dl-list {
@@ -89,8 +90,8 @@
   align-items: center;
   gap: 16px;
   padding: 12px 14px;
-  background: var(--color-bg-card);
-  border: 1px solid var(--color-border);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
   border-radius: 10px;
 }
 
@@ -106,34 +107,35 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  text-align: left;
+  color: inherit;
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  cursor: pointer;
+  max-width: 100%;
+  flex: 0 1 auto;
+  min-height: 30px;
 }
 
 .dl-badge {
   flex: none;
-  padding: 2px 8px;
-  border-radius: 10px;
+  min-width: 3em;
+  text-align: center;
+  padding: 3px 6px;
+  border-radius: 12px;
   font-size: 12px;
-  background: var(--color-hover);
-  color: var(--color-text-dim);
-}
-
-.dl-badge.active {
-  background: rgba(91, 141, 239, 0.22);
-  color: var(--color-accent);
-}
-
-.dl-badge.finished {
-  background: rgba(56, 186, 116, 0.18);
-  color: #38ba74;
+  color: var(--fg-muted);
 }
 
 .dl-badge.failed {
-  background: rgba(226, 94, 94, 0.18);
-  color: #e25e5e;
+  background: var(--danger-soft); color: var(--danger-fg);
 }
 
 .dl-progress {
-  width: 240px;
+  flex: 0 0 300px;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -143,26 +145,26 @@
   flex: 1;
   height: 6px;
   border-radius: 3px;
-  background: var(--color-hover);
+  background: var(--bg-hover);
   overflow: hidden;
 }
 
 .dl-progress-fill {
   height: 100%;
-  background: var(--color-text-dim);
+  background: var(--fg-muted);
   border-radius: 3px;
   transition: width 0.3s ease;
 }
 
 .dl-progress-fill.active {
-  background: var(--color-accent);
+  background: var(--accent-emphasis);
 }
 
 .dl-progress-text {
   flex: none;
   min-width: 76px;
   font-size: 12px;
-  color: var(--color-text-dim);
+  color: var(--fg-muted); font-variant-numeric: tabular-nums;
 }
 
 .dl-row-actions {
@@ -171,36 +173,36 @@
   gap: 8px;
 }
 
+.dl-batchbar button,
+.dl-modal-new button,
+.dl-modal-close,
+.dl-delete-actions button,
 .dl-row-actions button {
   padding: 5px 12px;
-  border: 1px solid var(--color-border);
-  background: var(--color-bg);
-  color: var(--color-text);
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  color: var(--fg-default);
   border-radius: 6px;
   cursor: pointer;
   font-size: 13px;
 }
 
-.dl-row-actions button.primary {
-  background: var(--color-accent);
-  border-color: var(--color-accent);
-  color: #fff;
-}
+
 
 .dl-dir {
   font-size: 12px;
-  color: var(--color-text-dim);
+  color: var(--fg-muted);
 }
 
 /* ---- Batch selection ---- */
 .dl-row.selectable { cursor: pointer; user-select: none; }
-.dl-row.selectable:hover { background: var(--color-hover); }
+.dl-row.selectable:hover { background: var(--bg-hover); }
 .dl-row.selectable .dl-row-actions, .dl-row.selectable .dl-badge { cursor: default; }
-.dl-row.selectable.selected { background: rgba(91, 141, 239, 0.13); }
+.dl-row.selectable.selected { background: var(--accent-soft); }
 
 .dl-row.selected {
-  border-color: var(--color-accent);
-  box-shadow: inset 0 0 0 1px var(--color-accent);
+  border-color: var(--accent-fg);
+
 }
 
 .dl-footer-actions, .dl-batchbar {
@@ -212,77 +214,49 @@
   gap: 6px;
 }
 .dl-footer-actions { margin-left: auto; }
-.dl-batchbar { border-right: 1px solid var(--color-border); padding-right: 8px; }
+.dl-batchbar { border-right: 1px solid var(--border-default); padding-right: 8px; }
 .dl-footer-actions .dl-batchbar button { padding: 5px 8px; }
 
 .dl-batch-count {
   margin-right: auto;
   font-size: 13px;
-  color: var(--color-accent);
-}
-
-.dl-batchbar button,
-.dl-modal-new button,
-.dl-modal-close {
-  padding: 5px 12px;
-  border: 1px solid var(--color-border);
-  background: var(--color-bg);
-  color: var(--color-text);
-  border-radius: 6px;
-  cursor: pointer;
-  font-size: 13px;
+  color: var(--accent-fg);
 }
 
 .dl-batchbar button.primary {
-  background: var(--color-accent);
-  border-color: var(--color-accent);
-  color: #fff;
+  background: var(--accent-emphasis);
+  border-color: var(--accent-fg);
+  color: var(--on-emphasis);
 }
 
 .dl-batchbar button.danger,
 .dl-row-actions button.danger {
-  background: rgba(226, 94, 94, 0.16);
-  border-color: rgba(226, 94, 94, 0.5);
-  color: #e25e5e;
+  background: var(--danger-soft);
+  border-color: var(--danger-soft);
+  color: var(--danger-fg);
 }
 
 .dl-batchbar button.ghost {
   background: transparent;
 }
 
+.dl-modal-new button:disabled,
 .dl-batchbar button:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
 
 /* ---- Relabel modal ---- */
-.dl-modal-backdrop {
-  position: fixed;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(0, 0, 0, 0.5);
-  z-index: 1000;
-}
-
 .dl-modal {
   width: 360px;
   max-width: calc(100vw - 40px);
-  display: flex;
-  flex-direction: column;
   gap: 14px;
-  padding: 18px;
-  background: var(--color-bg-card);
-  border: 1px solid var(--color-border);
-  border-radius: 12px;
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
 }
 
 .dl-modal-title {
   font-size: 15px;
   font-weight: 600;
-  color: var(--color-text);
+  color: var(--fg-default);
 }
 
 .dl-modal-labels {
@@ -295,18 +269,18 @@
 
 .dl-modal-label {
   padding: 6px 14px;
-  border: 1px solid var(--color-border);
-  background: var(--color-bg);
-  color: var(--color-text);
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  color: var(--fg-default);
   border-radius: 16px;
   cursor: pointer;
   font-size: 13px;
 }
 
 .dl-modal-label.active {
-  border-color: var(--color-accent);
-  background: rgba(91, 141, 239, 0.16);
-  color: var(--color-accent);
+  border-color: var(--accent-fg);
+  background: var(--accent-soft);
+  color: var(--accent-fg);
 }
 
 .dl-modal-new {
@@ -318,20 +292,15 @@
   flex: 1;
   min-width: 0;
   padding: 7px 12px;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--border-default);
   border-radius: 8px;
-  background: var(--color-bg);
-  color: var(--color-text);
+  background: var(--bg-canvas);
+  color: var(--fg-default);
   outline: none;
 }
 
 .dl-modal-input:focus {
-  border-color: var(--color-accent);
-}
-
-.dl-modal-new button:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
+  border-color: var(--fg-muted);
 }
 
 .dl-modal-close {
@@ -343,11 +312,12 @@
   margin: 0;
   font-size: 13px;
   line-height: 1.5;
-  color: var(--color-text-dim);
+  color: var(--fg-muted);
 }
 
 .dl-delete-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -359,39 +329,32 @@
   align-items: center;
   gap: 6px;
   font-size: 13px;
-  color: var(--color-text);
-  cursor: pointer;
-  user-select: none;
+  color: var(--fg-default);
+  user-select: none; min-height: 34px; cursor: pointer;
 }
 
 .dl-delete-erase input {
-  accent-color: var(--color-accent);
+  accent-color: var(--accent-fg);
 }
 
 .dl-delete-actions {
+  margin-left: auto;
   display: flex;
   gap: 8px;
 }
 
-.dl-delete-actions button {
-  padding: 5px 14px;
-  border: 1px solid var(--color-border);
-  background: var(--color-bg);
-  color: var(--color-text);
-  border-radius: 6px;
-  cursor: pointer;
-  font-size: 13px;
-}
+.dl-delete-actions button { padding: 5px 14px; }
 
 .dl-delete-actions button.danger {
-  background: rgba(226, 94, 94, 0.16);
-  border-color: rgba(226, 94, 94, 0.5);
-  color: #e25e5e;
+  background: var(--danger-soft);
+  border-color: var(--danger-soft);
+  color: var(--danger-fg);
 }
 
 .dl-delete-actions button.danger:hover {
-  background: rgba(226, 94, 94, 0.28);
-  border-color: rgba(226, 94, 94, 0.7);
+  background: var(--danger-emphasis);
+  border-color: var(--danger-fg);
+  color: var(--on-emphasis);
 }
 
 /* -- downloads page cover thumbnail -- */
@@ -401,7 +364,7 @@
   height: 72px;
   border-radius: 6px;
   overflow: hidden;
-  background: var(--color-hover);
+  background: var(--bg-hover);
 }
 .dl-thumb img {
   width: 100%;
@@ -412,25 +375,11 @@
 .dl-thumb-placeholder {
   width: 100%;
   height: 100%;
-  background: linear-gradient(135deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.01));
+  background: var(--bg-hover);
 }
 /* title is now a button; keep ellipsis + add link affordance */
-.dl-row-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  text-align: left;
-  color: inherit;
-  background: none;
-  border: none;
-  padding: 0;
-  margin: 0;
-  font: inherit;
-  cursor: pointer;
-  max-width: 100%;
-}
 .dl-row:not(.selectable) .dl-row-title:hover {
-  color: var(--color-accent);
+  color: var(--accent-fg);
   text-decoration: underline;
 }
 
@@ -440,14 +389,21 @@
   margin-top: 0;
   flex: none;
   padding: 12px 24px;
-  border-top: 1px solid var(--color-border);
-  background: var(--color-bg-sidebar);
+  border-top: 1px solid var(--border-muted);
+  background: transparent;
 }
 .dl-footer-actions > button:disabled { opacity: .55; cursor: default; }
 .dl-failures .dl-modal-title { display: flex; align-items: center; justify-content: space-between; }
 .dl-failure-list { max-height: 60vh; overflow-y: auto; overflow-wrap: anywhere; }
-.dl-failure-list section { padding: 10px 0; border-top: 1px solid var(--color-border); }
-.dl-failure-list section div { font-size: 13px; margin-top: 6px; color: var(--color-text-dim); }
+.dl-failure-list section { padding: 10px 0; border-top: 1px solid var(--border-default); }
+.dl-failure-list section div { font-size: 13px; margin-top: 6px; color: var(--fg-muted); }
 
-.dl-stats button {font:inherit;border:none;cursor:pointer;background:transparent;color:inherit;padding:2px 0}
-.dl-stats button:hover,.dl-stats button[aria-pressed=true] {color:var(--color-accent);text-decoration:underline;text-underline-offset:4px}
+.dl-stats button {font:inherit;border:none;cursor:pointer;background:transparent;color:inherit;padding:8px 5px}
+.dl-stats button:hover,.dl-stats button[aria-pressed=true] {color:var(--accent-fg);text-decoration:underline;text-underline-offset:4px}
+.dl-badge, .dl-row-actions { cursor: default; }
+.dl-row-actions button { min-height: 30px; }
+.dl-row-actions button:first-child { min-width: 80px; }
+
+.dl-row-actions button:hover:not(:disabled) { border-color: var(--fg-muted); }
+
+.dl-stats button:hover { background:var(--bg-hover); border-radius: 6px; }

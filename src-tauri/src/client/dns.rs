@@ -234,9 +234,6 @@ pub fn pinned_hosts() -> Vec<String> {
 
 /// Read-only snapshots + explicit one-shot lookups used by the network
 /// diagnostic (`client::diag`).
-pub fn doh_endpoint() -> String {
-    doh_url()
-}
 pub async fn lookup_doh(doh: &str, host: &str) -> anyhow::Result<Vec<IpAddr>> {
     doh_lookup(doh, host).await
 }

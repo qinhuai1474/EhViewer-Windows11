@@ -2,7 +2,7 @@
 //! Uses reqwest (rustls) with a persistent cookie store, plus per-request
 //! Referer / Origin / uconfig headers so E-Hentai serves the right content.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -18,20 +18,19 @@ pub const USER_AGENT: &str =
 /// Which EH site is active (E or EX), mirroring Settings.getGallerySite().
 static SITE: AtomicU8 = AtomicU8::new(0);
 
-/// Mutable extra cookie pairs sent on every request (uconfig, session).
-static EXTRA_COOKIES: OnceLock<std::sync::RwLock<Vec<(String, String)>>> = OnceLock::new();
+// Rebuild only when settings change. HeaderValue clones share the bytes.
+static COOKIE_HEADER: RwLock<Option<HeaderValue>> = RwLock::new(None);
 
 /// Max automatic retries for transient list/detail GET failures (network).
-static MAX_RETRIES: OnceLock<std::sync::RwLock<u32>> = OnceLock::new();
+static MAX_RETRIES: AtomicU32 = AtomicU32::new(3);
 
 /// Sets the retry count (mirrors `Settings.max_retries`); applied on settings change.
 pub fn set_max_retries(n: u32) {
-    let lock = MAX_RETRIES.get_or_init(|| std::sync::RwLock::new(3));
-    *lock.write().unwrap() = n;
+    MAX_RETRIES.store(n, Ordering::Relaxed);
 }
 
 fn max_retries() -> u32 {
-    MAX_RETRIES.get().map(|l| *l.read().unwrap()).unwrap_or(3)
+    MAX_RETRIES.load(Ordering::Relaxed)
 }
 
 pub fn set_site(site: u8) {
@@ -42,35 +41,24 @@ pub fn site() -> u8 {
     SITE.load(Ordering::Relaxed)
 }
 
-/// Replaces the extra cookie set (e.g. the `uconfig` value).
-pub fn set_extra_cookies(pairs: Vec<(String, String)>) {
-    let lock = EXTRA_COOKIES.get_or_init(|| std::sync::RwLock::new(Vec::new()));
-    let mut w = lock.write().unwrap();
-    *w = pairs;
+fn cookie_header(settings: &crate::settings::Settings) -> Option<HeaderValue> {
+    let mut value = String::new();
+    for cookie in &settings.session_cookies {
+        value.push_str(&cookie.name);
+        value.push('=');
+        value.push_str(&cookie.value);
+        value.push_str("; ");
+    }
+    value.push_str("uconfig=");
+    value.push_str(&settings.config.uconfig());
+    let mut header = HeaderValue::from_str(&value).ok()?;
+    header.set_sensitive(true);
+    Some(header)
 }
 
-/// Session cookies (ipb_member_id / ipb_pass_hash / igneous) that unlock galleries.
-static SESSION_COOKIES: OnceLock<std::sync::RwLock<Vec<(String, String)>>> = OnceLock::new();
-
-pub fn set_session_cookies(pairs: Vec<(String, String)>) {
-    let lock = SESSION_COOKIES.get_or_init(|| std::sync::RwLock::new(Vec::new()));
-    let mut w = lock.write().unwrap();
-    *w = pairs;
-}
-
-fn extra_cookie_header() -> HeaderValue {
-    let session = SESSION_COOKIES
-        .get_or_init(|| std::sync::RwLock::new(Vec::new()));
-    let session = session.read().unwrap();
-    let extra = EXTRA_COOKIES.get_or_init(|| std::sync::RwLock::new(Vec::new()));
-    let extra = extra.read().unwrap();
-    let joined = session
-        .iter()
-        .chain(extra.iter())
-        .map(|(k, v)| format!("{}={}", k, v))
-        .collect::<Vec<_>>()
-        .join("; ");
-    HeaderValue::from_str(&joined).unwrap_or_else(|_| HeaderValue::from_static(""))
+pub(super) fn apply_cookies(settings: &crate::settings::Settings) {
+    let header = cookie_header(settings);
+    *COOKIE_HEADER.write().unwrap() = header;
 }
 
 fn build_headers(url: &str, referer: &str) -> HeaderMap {
@@ -110,8 +98,7 @@ fn build_headers(url: &str, referer: &str) -> HeaderMap {
             h.insert(REFERER, HeaderValue::from_str(referer).unwrap());
             h.insert(ORIGIN, HeaderValue::from_str(referer).unwrap());
         }
-        let cookie = extra_cookie_header();
-        if !cookie.is_empty() {
+        if let Some(cookie) = COOKIE_HEADER.read().unwrap().clone() {
             h.insert(COOKIE, cookie);
         }
     } else if super::url::is_trusted_image_host(&host) {
@@ -343,9 +330,9 @@ async fn send_checked(request: reqwest::RequestBuilder) -> EhResult<reqwest::Res
     if let Some(error) = EhError::status(response.status().as_u16()) {
         if matches!(error, EhError::Denied(_) | EhError::Limited | EhError::BandwidthExceeded) {
             if let Ok(body) = response.text().await {
-                if let Some(ban) = cooldown::ban(&body) {
-                    cooldown::observe(&ban);
-                    return Err(ban);
+                if let Some(reason) = EhError::classify(&body).filter(|e| e.restriction().is_some()) {
+                    cooldown::observe(&reason);
+                    return Err(reason);
                 }
             }
         }
@@ -431,7 +418,7 @@ async fn get_text_once(url: &str, referer: Option<&str>) -> EhResult<String> {
     let body = resp
         .text()
         .await
-        .map_err(|e| EhError::Network(e.to_string()))?;
+        .map_err(|e| EhError::Network(e.without_url().to_string()))?;
 
     if let Some(err) = EhError::classify(&body) {
         cooldown::observe(&err);
@@ -489,6 +476,16 @@ async fn fetch_bytes(url: &str, referer: Option<&str>, visible: Option<Foregroun
     ).await
 }
 
+// An expired CDN link is page-local. Explicit restrictions always win.
+fn image_download_error(url: &str, error: EhError) -> EhError {
+    if matches!(error, EhError::Denied(403))
+        && super::url::url_host(url).is_some_and(|host| !super::url::is_eh_host(&host))
+    {
+        return EhError::Http(403);
+    }
+    error
+}
+
 /// One attempt. Queue pacing is separate from header and read deadlines.
 pub(crate) async fn download_image(url: &str, referer: &str, idle: std::time::Duration) -> EhResult<Vec<u8>> {
     use tokio::time::timeout;
@@ -503,7 +500,8 @@ pub(crate) async fn download_image(url: &str, referer: &str, idle: std::time::Du
         let request = client().await.get(url).headers(build_headers(url, referer))
             .timeout(std::time::Duration::from_secs(3600));
         let mut response = timeout(idle, send_checked(request)).await
-            .map_err(|_| EhError::Network("连接超时".into()))??;
+            .map_err(|_| EhError::Network("连接超时".into()))?
+            .map_err(|e| image_download_error(url, e))?;
         let mut bytes = Vec::new();
         while let Some(chunk) = timeout(idle, response.chunk()).await
             .map_err(|_| EhError::Network("传输超时".into()))?
@@ -550,7 +548,7 @@ async fn read_checked_image(resp: reqwest::Response) -> EhResult<Vec<u8>> {
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| EhError::Network(e.to_string()))?;
+        .map_err(|e| EhError::Network(e.without_url().to_string()))?;
     check_image_response(&bytes)?;
     Ok(bytes.to_vec())
 }
@@ -592,7 +590,7 @@ where
     let mut bytes = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| EhError::Network(e.to_string()))?;
+        let chunk = chunk.map_err(|e| EhError::Network(e.without_url().to_string()))?;
         received += chunk.len() as u64;
         bytes.extend_from_slice(&chunk);
         if total > 0 {
@@ -614,7 +612,7 @@ pub async fn post_json(url: &str, body: &serde_json::Value) -> EhResult<String> 
         let text = resp
             .text()
             .await
-            .map_err(|e| EhError::Network(e.to_string()))?;
+            .map_err(|e| EhError::Network(e.without_url().to_string()))?;
         if let Some(err) = EhError::classify(&text) {
             cooldown::observe(&err);
             return Err(err);
@@ -630,6 +628,19 @@ pub async fn post_json(url: &str, body: &serde_json::Value) -> EhResult<String> 
 mod tests {
     use super::*;
     use std::sync::MutexGuard;
+
+    #[test]
+    fn only_plain_external_image_denial_is_page_local() {
+        let cdn = "https://images.example.org/photo";
+        assert!(image_download_error(cdn, EhError::Denied(403)).restriction().is_none());
+        assert!(image_download_error("https://e-hentai.org/fullimg", EhError::Denied(403)).restriction().is_some());
+        for e in [EhError::Banned(None), EhError::Denied(401), EhError::Limited,
+                  EhError::BandwidthExceeded, EhError::Validation(String::new())] {
+            assert!(image_download_error(cdn, e).restriction().is_some());
+        }
+        assert!(EhError::classify("A comment has been removed").is_none());
+        assert!(matches!(EhError::classify("This gallery has been removed"), Some(EhError::GalleryNotFound)));
+    }
 
     #[test]
     fn only_dedicated_cdn_hosts_get_thumbnail_slots() {
@@ -729,14 +740,31 @@ mod tests {
 
     #[test]
     fn build_headers_omits_cookies_for_foreign_hosts() {
-        set_session_cookies(vec![("ipb_member_id".to_string(), "s3cr3t".to_string())]);
+        let mut settings = crate::settings::Settings::default();
+        settings.session_cookies.push(crate::settings::CookiePair {
+            name: "test".into(), value: "sample".into(),
+        });
+        let previous = COOKIE_HEADER.write().unwrap().replace(cookie_header(&settings).unwrap());
         let h = build_headers("https://img.evil.example.com/x.jpg", "https://e-hentai.org");
         // Credentials must never be forwarded to a host outside the EH site family.
         assert!(!h.contains_key(reqwest::header::COOKIE));
         assert!(!h.contains_key(reqwest::header::REFERER));
         assert!(h.contains_key(reqwest::header::USER_AGENT));
         // Reset the shared global so parallel tests are unaffected.
-        set_session_cookies(vec![]);
+        *COOKIE_HEADER.write().unwrap() = previous;
+    }
+
+    #[test]
+    fn cookies_preserve_order_and_reject_invalid_values() {
+        let mut settings = crate::settings::Settings::default();
+        settings.session_cookies.push(crate::settings::CookiePair {
+            name: "test".into(), value: "sample".into(),
+        });
+        let header = cookie_header(&settings).unwrap();
+        assert!(header.is_sensitive());
+        assert_eq!(header.to_str().unwrap(), format!("test=sample; uconfig={}", settings.config.uconfig()));
+        settings.session_cookies[0].value.push('\n');
+        assert!(cookie_header(&settings).is_none());
     }
 }
 

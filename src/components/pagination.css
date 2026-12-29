@@ -5,7 +5,7 @@
   gap: 12px;
   flex-wrap: wrap;
   margin-top: 18px;
-  color: var(--color-text-dim);
+  color: var(--fg-muted);
   font-size: 13px;
 }
 
@@ -18,8 +18,8 @@
 .pagination-buttons button {
   width: 32px;
   height: 30px;
-  border: 1px solid var(--color-border);
-  background: var(--color-bg-card);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
   color: inherit;
   border-radius: 6px;
   cursor: pointer;

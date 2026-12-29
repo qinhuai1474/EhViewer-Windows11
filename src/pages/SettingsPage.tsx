@@ -1,8 +1,11 @@
+import { Modal } from "../components/Modal";
+import { Skeleton } from "../components/Skeleton";
+import { Section, CollapseSection, SelectSetting, SwitchSetting, CookieInput, TextSetting, NumberSetting, TextAreaSetting } from "./SettingsFields";
 import { invoke } from "@tauri-apps/api/core";
 import { byName } from "../lib/nameOrder";
 import { SplitPicker } from "./SplitGallery";
-import { categories, previewRow } from "../lib/renamePreview";
-import { useEffect, useMemo, useState } from "react";
+import { RenamePreviewModal } from "./RenamePreviewModal";
+import { useEffect, useState } from "react";
 import {
   cookieSave,
   cookieVerify,
@@ -104,7 +107,7 @@ export function SettingsPage() {
     );
   }, [settings]);
 
-  const apply = (key: keyof AppSettings | string, value: unknown) => {
+  const apply = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
     setSettings((prev) => (prev ? { ...prev, [key]: value } : prev));
     setFlash(null);
     settingsSet(key, value)
@@ -189,38 +192,28 @@ export function SettingsPage() {
     }
   };
 
-  const saveAuthors = async (names: string[], added = false) => {
-    if (savingTerms) return;
-    setSavingTerms(true);
-    setAuthorError("");
-    try {
-      setSettings(await settingsSet("favorite_authors", names));
-      setRenamePreview(null);
-      if (added) setAuthorInput("");
-      setFlash("已保存");
-    } catch (e) {
-      setAuthorError(String(e));
-    } finally {
-      setSavingTerms(false);
-    }
-  };
-
-  const applyRenameTerms = async (terms: string[]) => {
+  const saveTerms = async (key: "favorite_authors" | "rename_filter_terms", terms: string[]) => {
     if (savingTerms) return false;
+    const setError = key === "favorite_authors" ? setAuthorError : setRuleError;
     setSavingTerms(true);
-    setRuleError("");
+    setError("");
     try {
-      setSettings(await settingsSet("rename_filter_terms", terms));
+      setSettings(await settingsSet(key, terms));
       setRenamePreview(null);
       setFlash("已保存");
       return true;
     } catch (e) {
-      setRuleError(String(e));
+      setError(String(e));
       return false;
     } finally {
       setSavingTerms(false);
     }
   };
+
+  const saveAuthors = async (names: string[], added = false) => {
+    if (await saveTerms("favorite_authors", names) && added) setAuthorInput("");
+  };
+  const applyRenameTerms = (terms: string[]) => saveTerms("rename_filter_terms", terms);
 
   const mergeTerms = async (added: string[]) => {
     const seen = new Set(renameTerms.map(termKey));
@@ -328,7 +321,7 @@ export function SettingsPage() {
     return (
       <section className="page">
         <h1 className="page-title">设置</h1>
-        {err ? <p className="st-err">{err}</p> : <p className="page-hint">加载设置…</p>}
+        {err ? <p className="st-err">{err}</p> : <Skeleton view="settings" />}
       </section>
     );
   }
@@ -344,14 +337,14 @@ export function SettingsPage() {
     <section className="page settings">
       <div className="st-head">
         <h1 className="page-title">设置</h1>
-        {flash && <span className="st-flash">{flash}</span>}
+        <span className={err ? "st-err" : "st-flash"} role="status">{err || flash}</span>
       </div>
-      {err && <p className="st-err">{err}</p>}
+
 
       <Section title="画廊重命名、拆分与合并">
         <p className="st-hint">
-          {s.rename_scan_all ? "递归处理含图片或画廊标记的子目录，包括已改名的画廊。" : "仅处理带画廊标记的 gid-标题 文件夹。"}
-          成功改名后移出对应下载记录，保留图片。
+          {s.rename_scan_all ? "扫描所有画廊子目录，含已改名的画廊。" : "仅扫描带画廊标记的原名文件夹。"}
+          改名后移除下载记录，保留图片。
         </p>
         <ScanPath value={s.rename_scan_dir ?? ""} save={v=>apply("rename_scan_dir",v)} error={setErr} />
         <CollapseSection title="收藏作者标签">
@@ -377,7 +370,7 @@ export function SettingsPage() {
             {authorError && <p role="alert">{authorError}</p>}
           </fieldset>
         </CollapseSection>
-        <CollapseSection title="标签库（过滤无用标签）">
+        <CollapseSection title="过滤标签库">
           <fieldset className="rn-library" disabled={savingTerms}>
           <div className="rn-groups">
             {renameGroups.map(({ title, optional }, index) => {
@@ -446,12 +439,38 @@ export function SettingsPage() {
           <button disabled={renameBusy} onClick={() => setOrganize("split")}>拆分</button>
           <button disabled={renameBusy} onClick={() => setOrganize("merge")}>合并</button>
           <label className="st-field st-switch" style={{ marginLeft: "auto" }}>
-            <span>整体扫描重命名</span>
+            <span>扫描全部子目录</span>
             <input type="checkbox" checked={!!s.rename_scan_all} disabled={renameBusy}
               onChange={e => apply("rename_scan_all", e.target.checked)} />
           </label>
         </div>
-        <p className="st-hint">先扫描预览再执行；取消不会有任何改动。</p>
+      </Section>
+
+      <Section title="下载与重试">
+        <div className="st-grid">
+          <SwitchSetting label="始终下载原图" checked={s.download_always_original} onChange={(v) => apply("download_always_original", v)} />
+          <NumberSetting label="并发线程数（1–10）" value={s.download_threads} min={1} max={10} onChange={v => apply("download_threads", v)} />
+          <NumberSetting label="下载间隔（秒）" value={s.download_interval_secs} max={Number.MAX_SAFE_INTEGER} onChange={v => apply("download_interval_secs", v)} />
+          <NumberSetting label="单页重试次数" value={s.max_retries} onChange={v => apply("max_retries", v)} />
+          <NumberSetting label="队列轮流重试次数" value={s.queue_retries} onChange={v => apply("queue_retries", v)} />
+          <SwitchSetting label="预解析地址（下次下载生效）" checked={s.download_lookahead} onChange={(v) => apply("download_lookahead", v)} />
+          <SwitchSetting label="关闭窗口后在托盘继续运行" checked={s.close_to_tray} onChange={(v) => apply("close_to_tray", v)} />
+        </div>
+        <p className="st-hint">连续 5 页失败后跳过本轮。重试次数填 0 可关闭重试。</p>
+      </Section>
+
+      <Section title="下载目录与索引">
+        <div className="st-grid">
+          <TextSetting label="下载目录" value={s.download_dir ?? ""} placeholder="默认 图片/EhViewer" onChange={(v) => apply("download_dir", v)} />
+          <NumberSetting label="每页下载条数" value={s.download_list_page_size} min={1} onChange={v => apply("download_list_page_size", v)} />
+          <SwitchSetting label="下载页显示缩略图" checked={s.download_show_thumb} onChange={(v) => apply("download_show_thumb", v)} />
+          <SwitchSetting label="建立已下载画廊索引" checked={s.download_index_enabled} onChange={(v) => apply("download_index_enabled", v)} />
+          <IndexTools enabled={s.download_index_enabled} />
+          <SwitchSetting label="自动归档已完成的下载" checked={s.download_archive_completed} onChange={(v) => apply("download_archive_completed", v)} />
+        </div>
+        <p className="st-hint">
+          仅归档默认标签下的任务。关闭后不会移回。
+        </p>
       </Section>
 
       <Section title="站点与登录">
@@ -477,13 +496,16 @@ export function SettingsPage() {
         <div className="st-grid">
           <SelectSetting label="代理类型" value={s.proxy_type} options={PROXY_TYPES} onChange={(v) => apply("proxy_type", Number(v))} />
           <TextSetting label="代理地址（host:port，HTTP/SOCKS5 时使用）" placeholder={s.proxy_type === 3 ? "127.0.0.1:1080" : "127.0.0.1:7890"} value={s.proxy_url ?? ""} onChange={(v) => apply("proxy_url", v)} />
-          <NumberSetting label="请求超时（秒）" value={s.timeout_secs} onChange={(v) => apply("timeout_secs", Math.max(1, v))} />
-          <SwitchSetting label="使用内置站点 IP 表" checked={s.use_builtin_hosts} onChange={(v) => apply("use_builtin_hosts", v)} />
-          <TextSetting label="DoH 解析器" value={s.doh_url} onChange={(v) => apply("doh_url", v)} />
-          <TextSetting label="自定义 Host（自建镜像，留空禁用）" value={s.custom_host ?? ""} onChange={(v) => apply("custom_host", v)} />
-          <TextAreaSetting label="自定义 Hosts（每行：域名 IP[,IP…]，优先级最高）" value={s.hosts_override} onChange={(v) => apply("hosts_override", v)} />
+          <NumberSetting label="请求超时（秒）" value={s.timeout_secs} min={1} max={Number.MAX_SAFE_INTEGER} onChange={v => apply("timeout_secs", v)} />
         </div>
-        <p className="st-hint">内置站点 IP 表 + DoH 可缓解 DNS 污染导致的连接失败；若直连提示 SNI-DPI 阻断，请选择 HTTP/SOCKS5 代理或开启系统代理。自定义 Hosts 会最优先采用。</p>
+        <CollapseSection title="高级网络设置">
+          <div className="st-grid">
+            <SwitchSetting label="使用内置站点 IP 表" checked={s.use_builtin_hosts} onChange={(v) => apply("use_builtin_hosts", v)} />
+            <TextSetting label="DoH 解析器" value={s.doh_url} onChange={(v) => apply("doh_url", v)} />
+            <TextSetting label="自定义 Host（自建镜像，留空禁用）" value={s.custom_host ?? ""} onChange={(v) => apply("custom_host", v)} />
+            <TextAreaSetting label="自定义 Hosts（每行：域名 IP[,IP…]，优先级最高）" value={s.hosts_override} onChange={(v) => apply("hosts_override", v)} />
+          </div>
+        </CollapseSection>
         <div className="st-actions">
           <button onClick={runNetworkDiag} disabled={diagBusy}>{diagBusy ? "诊断中…" : "网络诊断"}</button>
         </div>
@@ -508,11 +530,11 @@ export function SettingsPage() {
       <Section title="浏览与标签">
         <div className="st-grid">
           <SelectSetting label="缩略图分辨率" value={s.thumb_resolution} options={THUMBS} onChange={(v) => apply("thumb_resolution", Number(v))} />
-          <NumberSetting label="图片缓存（MB）" value={s.image_cache_size_mb} onChange={(v) => apply("image_cache_size_mb", Math.max(1, v))} />
+          <NumberSetting label="图片缓存（MB）" value={s.image_cache_size_mb} min={1} onChange={v => apply("image_cache_size_mb", v)} />
           <SwitchSetting label="启用标签翻译" checked={s.tag_translation_enabled} onChange={(v) => apply("tag_translation_enabled", v)} />
         </div>
         <div className="st-cookie">
-          <div className="st-title-sub">Tag 翻译库（EhTagDatabase 二进制，可选）</div>
+          <div className="st-title-sub">标签翻译库（EhTagDatabase）</div>
           <div className="st-actions">
             <input
               className="st-tagpath"
@@ -531,35 +553,8 @@ export function SettingsPage() {
           <SelectSetting label="翻页方向" value={s.reading_direction} options={DIRECTIONS} onChange={(v) => apply("reading_direction", v)} />
           <SelectSetting label="缩放模式" value={s.zoom_mode} options={ZOOMS} onChange={(v) => apply("zoom_mode", v)} />
           <SelectSetting label="起始位置" value={s.reading_start_position} options={STARTS} onChange={(v) => apply("reading_start_position", v)} />
-          <NumberSetting label="纵向预载页数（0–20）" value={s.reading_vertical_preload} onChange={(v) => apply("reading_vertical_preload", Math.max(0, Math.min(20, Math.round(v))))} />
+          <NumberSetting label="纵向预载页数（0–20）" value={s.reading_vertical_preload} max={20} onChange={v => apply("reading_vertical_preload", v)} />
         </div>
-      </Section>
-
-      <Section title="下载与重试">
-        <div className="st-grid">
-          <TextSetting label="下载目录" value={s.download_dir ?? ""} placeholder="留空使用 图片/EhViewer" onChange={(v) => apply("download_dir", v)} />
-          <SwitchSetting label="始终下载原图" checked={s.download_always_original} onChange={(v) => apply("download_always_original", v)} />
-          <NumberSetting label="并发线程数（1–10）" value={s.download_threads} onChange={(v) => apply("download_threads", Math.max(1, Math.min(10, v)))} />
-          <NumberSetting label="下载间隔（秒）" value={s.download_interval_secs} onChange={(v) => apply("download_interval_secs", Math.max(0, v))} />
-          <NumberSetting label="单页下载重试次数（默认 5）" value={s.max_retries} onChange={(v) => apply("max_retries", Math.min(4294967295, Math.max(0, Math.trunc(v))))} />
-          <NumberSetting label="队列循环重试次数（默认 5）" value={s.queue_retries} onChange={(v) => apply("queue_retries", Math.min(4294967295, Math.max(0, Math.trunc(v))))} />
-          <SwitchSetting label="图片地址预解析（下次启动下载生效）" checked={s.download_lookahead} onChange={(v) => apply("download_lookahead", v)} />
-          <SwitchSetting label="关闭主界面时最小化到托盘（后台下载）" checked={s.close_to_tray} onChange={(v) => apply("close_to_tray", v)} />
-        </div>
-        <p className="st-hint">单页重试用尽后，画廊排到队尾再补缺页。队列重试用尽后停止该画廊。设为 0 可关闭对应重试，站点受限时仍暂停整个队列。</p>
-      </Section>
-
-      <Section title="下载列表与归档">
-        <div className="st-grid">
-          <NumberSetting label="下载页每页条数（默认 9）" value={s.download_list_page_size} onChange={(v) => apply("download_list_page_size", Math.max(1, Math.round(v)))} />
-          <SwitchSetting label="下载页显示缩略图" checked={s.download_show_thumb} onChange={(v) => apply("download_show_thumb", v)} />
-          <SwitchSetting label="建立已下载画廊索引" checked={s.download_index_enabled} onChange={(v) => apply("download_index_enabled", v)} />
-          <IndexTools enabled={s.download_index_enabled} />
-          <SwitchSetting label="已完成归档" checked={s.download_archive_completed} onChange={(v) => apply("download_archive_completed", v)} />
-        </div>
-        <p className="st-hint">
-          “已完成归档”会把“默认”标签中的已完成项目移动到“已完成”标签；关闭后不会移回。
-        </p>
       </Section>
 
       <Section title="备份与隐私">
@@ -572,7 +567,7 @@ export function SettingsPage() {
           />
         </label>
         <p className="st-hint">
-          默认关闭。开启后备份可能包含可直接登录的会话凭据和完整画廊历史，只应保存在受信任的本地位置。
+          开启后，备份可能包含登录凭据和画廊历史。请勿分享。
         </p>
         <div className="st-actions">
           <button onClick={doExport}>导出数据</button>
@@ -608,227 +603,13 @@ export function SettingsPage() {
   );
 }
 
-function Section({ title, children }: { title: string; children: React.ReactNode }) {
-  return (
-    <section className="st-section">
-      <h2 className="st-title">{title}</h2>
-      {children}
-    </section>
-  );
-}
-
-function CollapseSection({
-  title,
-  defaultOpen = false,
-  children,
-}: {
-  title: string;
-  defaultOpen?: boolean;
-  children: React.ReactNode;
-}) {
-  const [open, setOpen] = useState(defaultOpen);
-  return (
-    <section className="st-section">
-      <button
-        className="st-collapse-head"
-        onClick={() => setOpen((o) => !o)}
-        aria-expanded={open}
-      >
-        <span className="st-collapse-title">{title}</span>
-        <span className="st-collapse-arrow">{open ? "▾" : "▸"}</span>
-      </button>
-      {open && children}
-    </section>
-  );
-}
-
-function RenamePreviewModal({
-  report,
-  busy,
-  onConfirm,
-  onClose,
-}: {
-  report: RenameReport;
-  busy: boolean;
-  onConfirm: (rows:number[]) => void;
-  onClose: () => void;
-}) {
-  const [filter, setFilter] = useState("全部");
-  const rows = useMemo(() => report.entries.map(previewRow), [report.entries]);
-  const [selected, setSelected] = useState(() => new Set(rows.filter(r => r.selectable).map(r => r.i)));
-  const visible = filter === "全部" ? rows : rows.filter(r => r.category === filter);
-  const available = visible.filter(r => r.selectable).map(r => r.i);
-  const allSelected = available.length > 0 && available.every(i => selected.has(i));
-  const toggle = (ids: number[], remove: boolean) => {
-    if (busy) return;
-    setSelected(prev => {
-      const next = new Set(prev);
-      for (const id of ids) {
-        if (remove) next.delete(id);
-        else next.add(id);
-      }
-      return next;
-    });
-  };
-  return (
-    <div className="rn-modal-backdrop" onMouseDown={busy ? undefined : onClose}>
-      <div className="rn-modal" role="dialog" aria-modal="true" aria-label="重命名预览" onMouseDown={e => e.stopPropagation()}>
-        <div className="rn-modal-title">
-          <span>重命名预览</span>
-          <select aria-label="筛选重命名预览" value={filter} onChange={e=>setFilter(e.target.value)}>
-            {categories.map(label => <option key={label}>{label}</option>)}
-          </select>
-          <button disabled={busy || !available.length} onClick={() => toggle(available, allSelected)}>
-            {allSelected ? "取消全选" : "全选"}
-          </button>
-        </div>
-        <div className="rn-modal-scroll">
-          <table className="rn-preview">
-            <thead>
-              <tr>
-                <th>重命名前</th>
-                <th>重命名后</th>
-                <th>状态</th>
-              </tr>
-            </thead>
-            <tbody>
-              {visible.map(({ e, i, selectable, text }) => (
-                <tr key={`${e.gid}-${i}`}
-                  className={selectable ? "rn-choice" : undefined}
-                  aria-selected={selectable ? selected.has(i) : undefined}
-                  tabIndex={selectable && !busy ? 0 : undefined}
-                  onClick={selectable ? () => toggle([i], selected.has(i)) : undefined}
-                  onKeyDown={event => {
-                    if (event.key === " " || event.key === "Enter") {
-                      event.preventDefault();
-                      if (selectable && !event.repeat) toggle([i], selected.has(i));
-                    }
-                  }}>
-                  <td className={`rn-old${e.status === "skipped" ? " skip" : ""}`}>{e.oldName}</td>
-                  <td className="rn-new">{e.newName || "—"}</td>
-                  <td className={`rn-status ${selectable && e.collision ? "collision" : e.status}`}>
-                    {text}
-                  </td>
-                </tr>
-              ))}
-              {visible.length === 0 && (
-                <tr>
-                  <td colSpan={3} className="rn-empty">没有符合条件的画廊。</td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-        <div className="rn-modal-actions">
-          <span aria-live="polite">将重命名 {selected.size} 项</span>
-          <button onClick={onClose} disabled={busy}>取消</button>
-          <button className="danger" onClick={()=>onConfirm([...selected])} disabled={busy || !selected.size}>
-            {busy ? "处理中…" : "确认重命名"}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function SelectSetting(props: {
-  label: string;
-  value: string | number;
-  options: { value: string | number; label: string }[];
-  onChange: (v: any) => void;
-}) {
-  return (
-    <label className="st-field">
-      <span>{props.label}</span>
-      <select value={props.value} onChange={(e) => props.onChange(e.target.value)}>
-        {props.options.map((o) => (
-          <option key={o.value} value={o.value}>{o.label}</option>
-        ))}
-      </select>
-    </label>
-  );
-}
-
-function SwitchSetting(props: { label: string; checked: boolean; onChange: (v: boolean) => void }) {
-  return (
-    <label className="st-field st-switch">
-      <span>{props.label}</span>
-      <input type="checkbox" checked={props.checked} onChange={(e) => props.onChange(e.target.checked)} />
-    </label>
-  );
-}
-
-function CookieInput(props: { label: string; value: string; onChange: (v: string) => void }) {
-  return (
-    <label className="st-field">
-      <span>{props.label}</span>
-      <input type="text" value={props.value} onChange={(e) => props.onChange(e.target.value)} />
-    </label>
-  );
-}
-
-function TextSetting(props: { label: string; value: string; placeholder?: string; onChange: (v: string) => void }) {
-  const [draft, setDraft] = useState(props.value);
-  useEffect(() => setDraft(props.value), [props.value]);
-  const commit = () => props.onChange(draft);
-  return (
-    <label className="st-field">
-      <span>{props.label}</span>
-      <input
-        type="text"
-        value={draft}
-        placeholder={props.placeholder}
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={commit}
-        onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
-      />
-    </label>
-  );
-}
-
-function NumberSetting(props: { label: string; value: number; onChange: (v: number) => void }) {
-  const [draft, setDraft] = useState(String(props.value));
-  useEffect(() => setDraft(String(props.value)), [props.value]);
-  const commit = () => props.onChange(Number(draft) || 0);
-  return (
-    <label className="st-field">
-      <span>{props.label}</span>
-      <input
-        type="number"
-        value={draft}
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={commit}
-        onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
-      />
-    </label>
-  );
-}
-
-function TextAreaSetting(props: { label: string; value: string; placeholder?: string; onChange: (v: string) => void }) {
-  const [draft, setDraft] = useState(props.value);
-  useEffect(() => setDraft(props.value), [props.value]);
-  const commit = () => props.onChange(draft);
-  return (
-    <label className="st-field">
-      <span>{props.label}</span>
-      <textarea
-        value={draft}
-        rows={4}
-        placeholder={props.placeholder}
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={commit}
-      />
-    </label>
-  );
-}
-
 function ScanPath({value,save,error}:{value:string;save:(v:string)=>void;error:(v:string)=>void}) {
   const [path,setPath]=useState(value);
   useEffect(()=>setPath(value),[value]);
   return <div className="scan-path">
-    <label htmlFor="scan-dir">扫描目录（固定路径）</label>
+    <label htmlFor="scan-dir">扫描目录</label>
     <div>
-      <input id="scan-dir" value={path} placeholder="留空使用下载根目录" onChange={e=>setPath(e.target.value)}
+      <input id="scan-dir" value={path} placeholder="留空使用下载目录" onChange={e=>setPath(e.target.value)}
         onBlur={()=>{if(path!==value)save(path)}} onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur()}} />
       <button title="打开所在文件夹" aria-label="打开所在文件夹" onClick={()=>invoke("open_scan_folder",{path}).catch(e=>error(String(e)))}>
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round"><path d="M3 19V5h7l2 3h9v3M3 19l3-8h17l-3 8Z"/></svg>
@@ -841,8 +622,8 @@ function IndexTools({enabled}:{enabled:boolean}){
   const [stats,setStats]=useState<[number,number]>();
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState("");
+  const [confirm, setConfirm] = useState<"clear" | "rebuild">();
   async function run(action:string){
-    if(action!=="stats"&&!window.confirm(action==="clear"?"清空已下载索引？保留图片和下载队列。":"用已完成任务和本地画廊标记替换索引？无法找到的旧记录将移除。"))return;
     setBusy(true);setError("");
     try{setStats(await invoke<[number,number]>("manage_index",{action}))}
     catch(e){setError(String(e))}finally{setBusy(false)}
@@ -851,8 +632,16 @@ function IndexTools({enabled}:{enabled:boolean}){
   return <div className="st-actions index-tools">
     <span>{busy?"处理中…":stats?stats[0]+" 条 · 约 "+(stats[1]/1024).toFixed(1)+" KiB":""}</span>
     <button disabled={busy} onClick={()=>run("stats")}>刷新</button>
-    <button disabled={busy||!enabled} onClick={()=>run("rebuild")}>重建索引</button>
-    <button disabled={busy} onClick={()=>run("clear")}>清空索引</button>
+    <button disabled={busy||!enabled} onClick={()=>setConfirm("rebuild")}>重建索引</button>
+    <button disabled={busy} onClick={()=>setConfirm("clear")}>清空索引</button>
     {error&&<span role="alert">{error}</span>}
+    {confirm && <Modal className="dl-modal" title="下载索引" onClose={()=>setConfirm(undefined)}>
+      <div className="dl-modal-title">{confirm==="clear"?"清空下载索引？":"重建下载索引？"}</div>
+      <p>{confirm==="clear"?"保留图片和下载队列。":"根据已完成任务和本地画廊标记重建，找不到的旧记录会被移除。"}</p>
+      <div className="dl-delete-actions">
+        <button data-initial-focus onClick={()=>setConfirm(undefined)}>取消</button>
+        <button className="danger" onClick={()=>{setConfirm(undefined);void run(confirm)}}>{confirm==="clear"?"清空":"重建"}</button>
+      </div>
+    </Modal>}
   </div>
 }
