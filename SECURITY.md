@@ -2,59 +2,46 @@
 
 ## Release verification
 
-The Windows executable and NSIS installer are unsigned. Compare the SHA-256 hash of the downloaded file with its entry in the same release’s `SHA256SUMS.txt`. If they differ, do not run the file. A matching hash does not authenticate the publisher. See the [PowerShell example](README.md#下载与校验).
+The standalone EXE and the per-user NSIS installer are unsigned. In PowerShell, replace the placeholder with the downloaded filename.
+
+```powershell
+(Get-FileHash -LiteralPath '.\EhViewer-Windows11-x.x.x-x64.exe' -Algorithm SHA256).Hash
+(Get-FileHash -LiteralPath '.\EhViewer-Windows11-x.x.x-x64-setup.exe' -Algorithm SHA256).Hash
+Get-Content -LiteralPath .\SHA256SUMS.txt
+```
+
+Compare the hash with the matching entry in a trusted copy of the release manifest. Do not run the file if the hashes differ. A match verifies file integrity but does not identify the publisher.
 
 ## Sensitive data
 
-Never commit or publish:
-
-- `settings.json`, SQLite databases, exported `ehviewer-backup-*.json` files
-- E-Hentai / ExHentai cookies, H@H client IPs or passkeys
-- proxy URLs containing credentials, private keys, API keys or tokens
-- `docs/skill-handoff.md`, build directories or a raw workspace ZIP
-
-Keep `release/` out of Git. For a GitHub Release, upload only the versioned EXE, installer and matching `SHA256SUMS.txt`. Exclude old or running copies.
-
-Portable exports omit session cookies, H@H credentials, local paths, proxy and host overrides, custom DoH URLs, download records and reading progress. Other preferences may still be personal. Review them before sharing.
-
-Redact proxy addresses, credentials, private IPs, local paths and gallery links before sharing diagnostic screenshots.
+Windows DPAPI protects saved login cookies, proxy addresses, search history and full backups (`.ehb`). Processes running as the same Windows user may still decrypt them. This protection does not cover downloaded images, the queue database or ordinary preferences JSON.
 
 ## Local gallery data
 
-The download index can retain gallery titles and relative folder names after queue removal. Disabling indexing hides reminders but keeps existing records. Clearing the index leaves downloads and images intact. Review rename selections before confirming. Filters can hide selected rows.
+Close v0.2.5 before starting v0.3.0 for the first time. The new version copies the settings and a consistent SQLite snapshot into its own profile. The original profile remains available for rollback. The read-only settings snapshot is DPAPI-protected. The database snapshot is unencrypted and sensitive. Both versions use the same gallery files. Avoid running them together. Demo mode uses separate storage.
+
+Check the target directory before renaming folders. A full scan can include folders outside the queue. The file deletion checkbox is initially off and remembers your last choice, even after cancellation. Check it before confirming. Selecting file deletion permanently removes the corresponding download directory.
 
 ## Splitting galleries
 
-**Keep original** is on by default. The app remembers your choice. If you turn it off, the app permanently deletes the original after verifying the copies. Back up images separately before splitting. Settings exports contain no images.
+The app remembers whether to keep the original collection. If you clear this option, a successful split permanently deletes the original after verification. Merging keeps the source folders.
 
 ## Restoring backups
 
-Version 2 uses `contains_sensitive_data` to select the import behavior.
+Preference JSON contains ordinary settings only. It excludes cookies, proxies, local paths, favorite authors and history.
 
-- `false` preserves the destination's credentials, paths and custom network fields. Download records and reading progress are left untouched.
-- `true` allows sensitive settings to be restored. A supplied downloads array replaces the current download records, even when empty. Reading progress is updated per gallery. Image files are not bundled.
-- Version 2 requires a boolean flag. Legacy backups without a version or with version 1 and no flag are treated as full backups. Invalid records and duplicate gallery IDs abort the import. Only import trusted files.
+Full `.ehb` backups use Windows DPAPI and contain login credentials, proxy settings, favorite authors, filter rules, downloads, reading progress, the downloaded gallery index and per-page rotation and mirroring. Use the original Windows account and device. Images and search history are excluded. Back up gallery files separately.
 
-Pause all downloads before a full restore. Review the number of records to be replaced before confirming. The database updates run in one transaction. Folder links are rebuilt only for existing directories matching the configured download layout.
-
-The optional full export is plaintext JSON. Windows DPAPI protects session cookies in the application's settings file. It does not protect exported JSON. If cookie encryption fails, saving returns an error instead of writing plaintext cookies.
+Only restore trusted files. Legacy v0.2.5 full JSON may contain plaintext credentials. Missing index or orientation fields preserve existing rows. Explicit empty lists clear those rows. Restore uses local directory settings.
 
 ## Building releases
 
-Use:
-
-```powershell
-pnpm build:release
-```
-
-The script remaps local source paths, scans the executable for the current user/repository paths, and refuses to continue if either remains. It also reports unsigned binaries. A valid Windows code-signing certificate is still required before public distribution.
+Keep `Cargo.lock` and use `./build.ps1` for locked builds, path remapping and version checks. Pass `-Installer` to build and hash both files. Use `-Offline` when dependencies are cached.
 
 ## Sharing source
 
-Share a Git clone/archive rather than copying the development workspace. Ignored build artifacts and local handoff files are not included by Git but are included by ordinary folder ZIP tools.
+Never publish cookies, settings, databases, backups or raw logs. Redact account details, proxy addresses, local paths and gallery information from screenshots and reports.
 
 ## Incident response
 
-If a backup containing cookies was shared, invalidate the E-Hentai session by signing out/all sessions where available, then sign in again. If a proxy credential or API key was exposed, rotate it immediately.
-
-Previously committed author metadata or screenshots remain in Git history even after the working tree is cleaned. Removing them completely requires the repository owner to make a deliberate history-rewrite/visibility decision.
+If credentials leak, revoke affected sessions and rotate exposed proxy credentials. Report the issue privately with a minimal, redacted example.
