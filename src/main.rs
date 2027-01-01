@@ -34,13 +34,13 @@ mod dashboard;
 mod detail;
 mod glue;
 mod history;
-#[cfg(test)]
-mod queue_and_browser_tests;
-#[cfg(test)]
-mod reader_tests;
 mod panel;
 mod queue;
+#[cfg(test)]
+mod queue_and_browser_tests;
 mod reader;
+#[cfg(test)]
+mod reader_tests;
 mod render;
 mod search;
 mod tray;
@@ -68,6 +68,26 @@ thread_local! {static STATE: RefCell<App>=RefCell::new(App::default());}
 unsafe fn redraw(h: HWND) {
     let _ = InvalidateRect(Some(h), None, false);
 }
+unsafe fn copy_clipboard(h: HWND, text: &str) {
+    if let Ok(temp) = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        w!("EDIT"),
+        &windows::core::HSTRING::from(text),
+        WS_CHILD | WINDOW_STYLE(ES_MULTILINE as u32),
+        0,
+        0,
+        1,
+        1,
+        Some(h),
+        None,
+        None,
+        None,
+    ) {
+        SendMessageW(temp, EM_SETSEL_ID, Some(WPARAM(0)), Some(LPARAM(-1)));
+        SendMessageW(temp, WM_COPY, None, None);
+        let _ = DestroyWindow(temp);
+    }
+}
 impl App {
     unsafe fn size(&mut self, h: HWND) {
         let mut r = RECT::default();
@@ -81,7 +101,13 @@ impl App {
         if self.v.tab < 2 {
             self.v.list.scroll = self.v.list.scroll.min(self.v.max());
         }
-        self.rt = None;
+        let pw = r.right.max(0) as u32;
+        let ph = r.bottom.max(0) as u32;
+        if let Some(rt) = &self.rt {
+            if pw > 0 && ph > 0 && rt.resize(pw, ph, self.dpi).is_err() {
+                self.rt = None;
+            }
+        }
     }
     unsafe fn paint(&mut self, h: HWND) {
         if self.v.tab < 2 {
@@ -196,7 +222,15 @@ impl App {
                 );
                 SetTimer(Some(h), timer::REFRESH_STATUS, 1000, None);
             }
-            if self.v.reader.is_some() && self.v.session.saved != self.v.reader {
+            if self.v.reader.is_some()
+                && self.v.session.saved != self.v.reader
+                && self
+                    .v
+                    .session
+                    .book
+                    .as_ref()
+                    .is_some_and(|b| b.src.files.is_none())
+            {
                 SetTimer(Some(h), timer::PERSIST, 400, None);
             }
             if p.end().is_err() {
@@ -266,6 +300,10 @@ impl App {
         String::from_utf16_lossy(&buf[..n])
     }
     unsafe fn reload(&mut self, h: HWND) {
+        if self.v.tab == 2 && self.v.q.local {
+            self.command(queue::Cmd::Local);
+            return;
+        }
         if self.v.tab >= 2 {
             self.backend
                 .as_ref()
@@ -430,6 +468,9 @@ impl App {
                 self.input(&self.v.query.clone())
             }
             Hit::Search => self.reload(h),
+            Hit::LocalFolder => {
+                let _ = PostMessageW(Some(h), WM_APP + 44, WPARAM(0), LPARAM(0));
+            }
             Hit::Dl(c) => self.command(c),
             Hit::Cursor(d) => {
                 let last = self.v.list_pages().saturating_sub(1);
@@ -470,7 +511,28 @@ impl App {
                         .send(backend::Command::Add(g, None));
                 }
             }
+            Hit::Scene(viewer::Act::TitleText) => {
+                if let (Some(rt), Some(title), Some(b)) = (
+                    self.rt.as_ref(),
+                    self.v.detail_title(),
+                    self.v.session.book.as_ref(),
+                ) {
+                    let idx = rt.hit_wrapped(
+                        title,
+                        self.v.w - 360.,
+                        20,
+                        27.,
+                        x - 336.,
+                        y + b.offset - 68.,
+                    );
+                    self.v.session.title_sel = Some((idx, idx));
+                    self.v.session.title_drag = true;
+                    let _ = SetCapture(h);
+                }
+            }
             Hit::Scene(a) => {
+                self.v.session.title_sel = None;
+                self.v.session.title_drag = false;
                 self.scene(a);
                 if a == viewer::Act::Scale {
                     self.v.scale_at(x);
@@ -499,7 +561,10 @@ impl App {
                     self.v.session.px = 0.;
                 }
             }
-            _ => {}
+            _ => {
+                self.v.session.title_sel = None;
+                self.v.session.title_drag = false;
+            }
         }
         if self.v.reader.is_none() {
             if self.v.full {
@@ -697,6 +762,13 @@ impl App {
             WM_LBUTTONDOWN => self.click(h, x, y),
             WM_LBUTTONUP | WM_CAPTURECHANGED => {
                 self.drag = None;
+                if self.v.session.title_drag {
+                    self.v.session.title_drag = false;
+                    if self.v.session.title_sel.is_some_and(|(a, b)| a == b) {
+                        self.v.session.title_sel = None;
+                    }
+                    redraw(h);
+                }
                 if self.v.session.scale_drag {
                     self.v.session.scale_drag = false;
                     self.save_prefs()
@@ -710,7 +782,30 @@ impl App {
                 }
             }
             WM_MOUSEMOVE => {
-                if self.v.session.pan.is_some() {
+                if self.v.session.title_drag {
+                    if let Ok(c) = LoadCursorW(None, IDC_IBEAM) {
+                        SetCursor(Some(c));
+                    }
+                    if let (Some(rt), Some(title), Some(b), Some((anchor, _))) = (
+                        self.rt.as_ref(),
+                        self.v.detail_title(),
+                        self.v.session.book.as_ref(),
+                        self.v.session.title_sel,
+                    ) {
+                        let idx = rt.hit_wrapped(
+                            title,
+                            self.v.w - 360.,
+                            20,
+                            27.,
+                            x - 336.,
+                            y + b.offset - 68.,
+                        );
+                        if self.v.session.title_sel != Some((anchor, idx)) {
+                            self.v.session.title_sel = Some((anchor, idx));
+                            redraw(h);
+                        }
+                    }
+                } else if self.v.session.pan.is_some() {
                     if let Ok(c) = LoadCursorW(None, IDC_SIZEALL) {
                         SetCursor(Some(c));
                     }
@@ -728,14 +823,14 @@ impl App {
                     } else {
                         if self.v.tab == 3 {
                             let p = &mut self.v.panel;
-                            p.offset = dashboard::Layout::new(
-                                &p.chip_widths.borrow(),
-                                &p.lines(&self.v.prefs),
+                            p.offset = p.with_home_layout(
+                                None,
                                 self.v.w,
                                 self.v.h,
                                 p.offset,
-                            )
-                            .drag(p.offset, self.v.h, y - prev);
+                                &self.v.prefs,
+                                |_, layout| layout.drag(p.offset, self.v.h, y - prev),
+                            );
                         } else {
                             self.v.drag(y - prev)
                         }
@@ -750,6 +845,7 @@ impl App {
                     if t != Hit::None {
                         let cursor = match t {
                             Hit::Search if x < self.v.w - 95. => IDC_IBEAM,
+                            Hit::Scene(viewer::Act::TitleText) => IDC_IBEAM,
                             Hit::Panel(panel::Op::Field("rating" | "cookies" | "import")) => {
                                 IDC_HAND
                             }
@@ -886,6 +982,14 @@ impl App {
 const EM_SETSEL_ID: u32 = 0xb1;
 unsafe extern "system" fn proc(h: HWND, m: u32, a: WPARAM, l: LPARAM) -> LRESULT {
     match m {
+        WAKE_INSTANCE => {
+            let _ = ShowWindow(h, SW_SHOW);
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(h);
+            return LRESULT(0);
+        }
         n if n == WM_APP + 1 => {
             let (full, old) = STATE.with(|s| {
                 let mut app = s.borrow_mut();
@@ -1024,24 +1128,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: WPARAM, l: LPARAM) -> LRESULT
                     .0;
                     let _ = DestroyMenu(menu);
                     if chosen == 1 {
-                        if let Ok(temp) = CreateWindowExW(
-                            WINDOW_EX_STYLE(0),
-                            w!("EDIT"),
-                            &windows::core::HSTRING::from(text),
-                            WS_CHILD | WINDOW_STYLE(ES_MULTILINE as u32),
-                            0,
-                            0,
-                            1,
-                            1,
-                            Some(h),
-                            None,
-                            None,
-                            None,
-                        ) {
-                            SendMessageW(temp, EM_SETSEL_ID, Some(WPARAM(0)), Some(LPARAM(-1)));
-                            SendMessageW(temp, WM_COPY, None, None);
-                            let _ = DestroyWindow(temp);
-                        }
+                        copy_clipboard(h, &text);
                     }
                 }
             }
@@ -1095,12 +1182,61 @@ unsafe fn theme_menus() {
         refresh();
     }
 }
+const WAKE_INSTANCE: u32 = WM_APP + 48;
+struct Instance(HANDLE);
+impl Drop for Instance {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
 unsafe fn run() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().collect();
+    let bench = args.iter().any(|a| a == "--bench");
+    let demo = bench || args.iter().any(|a| a == "--demo");
+    let class = if bench {
+        w!("EhViewerNative.Bench")
+    } else if demo {
+        w!("EhViewerNative.Demo")
+    } else {
+        w!("EhViewerNative.Desktop")
+    };
+    // Bench instances use independent per-process profiles.
+    let _instance = if bench {
+        None
+    } else {
+        let name = if demo {
+            w!("Local\\EhViewer.Windows11.Demo")
+        } else {
+            w!("Local\\EhViewer.Windows11.Desktop")
+        };
+        let guard = Instance(windows::Win32::System::Threading::CreateMutexW(
+            None, false, name,
+        )?);
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            for _ in 0..60 {
+                if let Ok(other) = FindWindowW(class, None) {
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(other, Some(&mut pid));
+                    if pid != 0 {
+                        let _ = AllowSetForegroundWindow(pid);
+                    }
+                    let _ = PostMessageW(Some(other), WAKE_INSTANCE, WPARAM(0), LPARAM(0));
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            return Ok(());
+        }
+        Some(guard)
+    };
+
     theme_menus();
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
     let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-    let class = w!("EhViewerNative.Desktop");
+
     let wc = WNDCLASSW {
         lpfnWndProc: Some(proc),
         hInstance: instance,
@@ -1120,6 +1256,8 @@ unsafe fn run() -> Result<()> {
     };
     AdjustWindowRectExForDpi(&mut r, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), dpi)?;
     let (w, h) = (r.right - r.left, r.bottom - r.top);
+    // Older builds hold only the profile lock, without the named mutex.
+    let previous = FindWindowW(class, None).ok();
     let hwnd = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         class,
@@ -1178,11 +1316,21 @@ unsafe fn run() -> Result<()> {
         Some(WPARAM(font.0 as usize)),
         Some(LPARAM(0)),
     );
-    let args: Vec<_> = std::env::args_os().collect();
-    let bench = args.iter().any(|a| a == "--bench");
-    let demo = bench || args.iter().any(|a| a == "--demo");
-    let b = backend::Backend::open(hwnd, bench, demo, args.iter().any(|a| a == "--large"))
-        .map_err(|_| Error::from(E_FAIL))?;
+
+    let b = match backend::Backend::open(hwnd, bench, demo, args.iter().any(|a| a == "--large")) {
+        Ok(b) => b,
+        Err(e) => {
+            if let Some(other) = previous.filter(|_| e.to_string() == "profile already open") {
+                let _ = ShowWindowAsync(other, SW_SHOW);
+                if IsIconic(other).as_bool() {
+                    let _ = ShowWindowAsync(other, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(other);
+                return Ok(());
+            }
+            return Err(Error::from(E_FAIL));
+        }
+    };
     if demo {
         SetWindowTextW(
             hwnd,
@@ -1211,6 +1359,7 @@ unsafe fn run() -> Result<()> {
             history::migrate(&mut a.v.panel, &b.prefs);
         }
         a.v.panel.s = b.snapshot.clone();
+        a.v.panel.invalidate_home();
         a.v.panel.keep = std::fs::read(b.prefs.with_file_name("keep"))
             .ok()
             .and_then(|v| v.first().copied())
@@ -1234,6 +1383,18 @@ unsafe fn run() -> Result<()> {
     let _ = UpdateWindow(hwnd);
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+        if msg.message == WM_APP + 44 && msg.hwnd == hwnd && !demo {
+            if let Some(path) = panel::pick(hwnd, true) {
+                STATE.with(|s| {
+                    let mut a = s.borrow_mut();
+                    a.v.q.local_root = Some(PathBuf::from(path));
+                    a.v.q.query.clear();
+                    a.command(queue::Cmd::Local);
+                });
+                redraw(hwnd);
+            }
+            continue;
+        }
         if msg.message == WM_APP + 43 {
             let field = STATE.with(|s| s.borrow().field);
             if let Some(path) = panel::pick(hwnd, msg.wParam.0 != 0) {

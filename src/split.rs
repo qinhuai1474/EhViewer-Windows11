@@ -420,7 +420,8 @@ pub fn combine(
     db: &crate::db::Db,
     sources: &[Source],
     name: &str,
-) -> Result<(), String> {
+    delete_sources: bool,
+) -> Result<(PathBuf, String), String> {
     let label = &sources.first().ok_or("未选择画廊")?.label;
     if sources.iter().any(|s| &s.label != label) {
         return Err("请选择同一标签下的目录".into());
@@ -433,7 +434,7 @@ pub fn combine(
             total: s.total,
         })
         .collect();
-    merge::merge(root, label, &inputs, name, &merge::unfinished(db)?).map(|_| ())
+    merge::merge(root, label, &inputs, name, &merge::unfinished(db)?, db, delete_sources)
 }
 #[cfg(test)]
 mod tests {

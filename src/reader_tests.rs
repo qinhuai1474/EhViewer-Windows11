@@ -61,6 +61,7 @@ fn local_priority_missing_page_fallback_and_session_isolation() {
     let tmp = b.folder.parent().unwrap().to_owned();
     let net = Arc::new(Mock(AtomicUsize::new(0)));
     let source = Arc::new(Source {
+        files: None,
         gid: 1,
         token: "test".into(),
         path: Some(b.folder.clone()),
@@ -112,6 +113,50 @@ fn local_priority_missing_page_fallback_and_session_isolation() {
     assert_eq!(a.v.reader, Some(0));
     a.scene(Act::Return);
     assert!(a.v.session.book.as_ref().unwrap().previews.is_none());
+    a.close_scene();
+    let dir = tmp.join("local-reader");
+    std::fs::create_dir_all(dir.join("nested.jpg")).unwrap();
+    std::fs::write(dir.join("note.txt"), b"text").unwrap();
+    assert!(backend::local_files(&dir).is_err());
+    for name in [
+        "page10.JPG",
+        "page2.png",
+        "page1.jpeg",
+        "page3.GIF",
+        "page4.bmp",
+        "page5.webp",
+    ] {
+        std::fs::write(dir.join(name), COVERS[0]).unwrap();
+    }
+    let files = backend::local_files(&dir).unwrap();
+    assert_eq!(files.len(), 6);
+    assert!(files[1].ends_with("page2.png") && files[5].ends_with("page10.JPG"));
+    a.open_local(&dir);
+    assert_eq!(a.v.reader, Some(0));
+    assert_eq!(a.v.total, 6);
+    let b = a.backend.as_ref().unwrap();
+    let src = a.v.session.book.as_ref().unwrap().src.clone();
+    let _task = b.page(88, src, 1, 500);
+    loop {
+        if let backend::Update::Book(88, Message::Image(1, result)) =
+            b.rx.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        {
+            assert!(result.is_ok());
+            break;
+        }
+    }
+    a.v.jump(2);
+    a.scene(Act::Return);
+    assert!(a.v.reader.is_none() && a.v.session.book.is_none());
+    assert!(a
+        .backend
+        .as_ref()
+        .unwrap()
+        .db
+        .get_download(0)
+        .unwrap()
+        .is_none());
     drop(a);
     assert_eq!(
         tmp,

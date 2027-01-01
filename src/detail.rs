@@ -104,7 +104,9 @@ impl View {
                 }
             } else {
                 let l = self.detail_layout();
-                if (l.toggle..l.toggle + 32.).contains(&y) && (336.0..465.).contains(&x) {
+                if (68.0..l.toggle).contains(&y) && (336.0..self.w - 24.).contains(&x) {
+                    TitleText
+                } else if (l.toggle..l.toggle + 32.).contains(&y) && (336.0..465.).contains(&x) {
                     Title
                 } else if (l.actions..l.actions + 34.).contains(&y) {
                     match x as i32 {
@@ -119,6 +121,31 @@ impl View {
             }
         };
         Hit::Scene(act)
+    }
+    pub fn detail_title(&self) -> Option<&str> {
+        if self.reader.is_some() {
+            return None;
+        }
+        let b = self.session.book.as_ref()?;
+        if b.previews.is_some() {
+            return None;
+        }
+        let t = title(&b.g.title, b.g.title_jpn.as_deref(), self.prefs.jp);
+        (!t.is_empty()).then_some(t)
+    }
+    pub fn detail_copy_text(&self) -> Option<String> {
+        let full = self.detail_title()?;
+        if let Some((a, b)) = self.session.title_sel {
+            if a != b {
+                let utf: Vec<u16> = full.encode_utf16().collect();
+                let lo = a.min(b).min(utf.len());
+                let hi = a.max(b).min(utf.len());
+                if lo < hi {
+                    return Some(String::from_utf16_lossy(&utf[lo..hi]));
+                }
+            }
+        }
+        Some(full.to_owned())
     }
     pub fn detail(&self, p: &mut Painter) {
         let b = self.session.book.as_ref().unwrap();
@@ -283,22 +310,20 @@ impl View {
                 )
             }
         }
-        let titles = p.wrap(name, w - 360., 20);
-        self.title_rows.set(titles.len().max(1));
+        let rows = p.draw_selectable_lines(
+            336.,
+            68. + y,
+            w - 360.,
+            27.,
+            name,
+            20,
+            TEXT,
+            self.session.title_sel,
+        );
+        self.title_rows.set(rows);
         let layout = self.detail_layout();
-        p.copy_zone(336., 68. + y, w - 360., layout.toggle - 68., name);
-        for (k, t) in titles.iter().enumerate() {
-            p.txt(
-                336.,
-                68. + y + k as f32 * 27.,
-                w - 360.,
-                27.,
-                t,
-                20,
-                TEXT,
-                false,
-            );
-        }
+        let copy_text = self.detail_copy_text().unwrap_or_else(|| name.to_owned());
+        p.copy_zone(336., 68. + y, w - 360., layout.toggle - 68., &copy_text);
         let ty = layout.toggle + y;
         if hot(Title) {
             p.block(336., ty, 129., 32., 6., HOVER, 0);

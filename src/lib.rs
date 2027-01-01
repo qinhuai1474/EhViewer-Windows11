@@ -169,6 +169,7 @@ pub fn set_setting_field(
         "download_list_page_size" => {
             s.download_list_page_size = value.as_u64().unwrap_or(9).max(1) as u32
         }
+        "merge_keep_sources" => s.merge_keep_sources = value.as_bool().unwrap_or(true),
         "download_show_thumb" => s.download_show_thumb = value.as_bool().unwrap_or(false),
         "download_archive_completed" => {
             s.download_archive_completed = value.as_bool().unwrap_or(false)

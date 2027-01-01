@@ -52,17 +52,47 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
     }
 }
 pub fn page_pixels(data: &[u8], limit: u32) -> Option<Pixels> {
-    let mut px = pixels(data, limit)?;
-    if data.starts_with(b"GIF") && limit > 360 {
-        px.clip = animation::Clip::decode(data, px.size.width, px.size.height);
+    if limit > 360 {
+        if let Some(page) = animation::decode_page(data, limit) {
+            return Some(Pixels {
+                clip: page.clip,
+                data: page.data,
+                size: D2D_SIZE_U {
+                    width: page.width,
+                    height: page.height,
+                },
+                native: page.native,
+            });
+        }
     }
-    Some(px)
+    pixels(data, limit).or_else(|| {
+        animation::decode_static_webp(data, limit).map(|page| Pixels {
+            clip: None,
+            data: page.data,
+            size: D2D_SIZE_U {
+                width: page.width,
+                height: page.height,
+            },
+            native: page.native,
+        })
+    })
 }
 pub struct Pixels {
     clip: Option<animation::Clip>,
     data: Vec<u8>,
     size: D2D_SIZE_U,
     pub native: (u32, u32),
+}
+#[cfg(test)]
+impl Pixels {
+    pub fn dummy(n: u32) -> Self {
+        Self {
+            clip: None,
+            data: Vec::new(),
+            size: D2D_SIZE_U::default(),
+            native: (n, n),
+        }
+    }
 }
 pub fn bytes(id: usize, path: Option<&Path>) -> Option<std::borrow::Cow<'static, [u8]>> {
     if let Some(dir) = path {
@@ -103,10 +133,14 @@ pub enum BitmapKey {
 // COM resources are owned by the UI thread. Drawing borrows them only for
 // synchronous calls. Pixels are created by the decoder with matching stride.
 pub struct Painter {
+    d2d: ID2D1Factory,
     rt: ID2D1HwndRenderTarget,
     pub copies: RefCell<Vec<(f32, f32, f32, f32, String)>>,
+    utf16: RefCell<Vec<u16>>,
     dw: IDWriteFactory,
     brush: ID2D1SolidColorBrush,
+    nav_icons: Vec<ID2D1PathGeometry>,
+    nav_stroke: ID2D1StrokeStyle,
     fonts: HashMap<u32, IDWriteTextFormat>,
     wic: IWICImagingFactory,
     maps: HashMap<BitmapKey, ID2D1Bitmap>,
@@ -166,29 +200,89 @@ impl Painter {
             fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             fonts.insert(size, fmt);
         }
+        let nav_stroke = f.CreateStrokeStyle(
+            &D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            },
+            None,
+        )?;
+        const PATHS: &[&[&[(f32, f32)]]] = include!("nav_paths.rs");
+        let scale = 22. / 24.;
+        let mut nav_icons = Vec::with_capacity(PATHS.len());
+        for icon in PATHS {
+            let geom = f.CreatePathGeometry()?;
+            let sink = geom.Open()?;
+            for path in *icon {
+                if let Some((&first, rest)) = path.split_first() {
+                    sink.BeginFigure(
+                        Vector2 {
+                            X: scale * first.0,
+                            Y: scale * first.1,
+                        },
+                        D2D1_FIGURE_BEGIN_HOLLOW,
+                    );
+                    for &(px, py) in rest {
+                        sink.AddLine(Vector2 {
+                            X: scale * px,
+                            Y: scale * py,
+                        });
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                }
+            }
+            sink.Close()?;
+            nav_icons.push(geom);
+        }
         Ok(Self {
+            d2d: f,
             rt,
             copies: Default::default(),
+            utf16: RefCell::new(Vec::with_capacity(256)),
             dw,
             brush,
+            nav_icons,
+            nav_stroke,
             fonts,
             wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?,
             maps: HashMap::new(),
             clips: HashMap::new(),
         })
     }
+    pub unsafe fn resize(&self, w: u32, h: u32, dpi: u32) -> Result<()> {
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        self.rt.Resize(&D2D_SIZE_U {
+            width: w,
+            height: h,
+        })?;
+        self.rt.SetDpi(dpi as f32, dpi as f32);
+        Ok(())
+    }
     pub fn copy_zone(&self, x: f32, y: f32, w: f32, h: f32, t: &str) {
         self.copies.borrow_mut().push((x, y, w, h, t.into()));
     }
     pub fn wrap(&self, text: &str, width: f32, size: u32) -> Vec<String> {
+        let utf: Vec<u16> = text.encode_utf16().collect();
+        if utf.is_empty() {
+            return Vec::new();
+        }
+        self.wrap_ranges(&utf, width, size)
+            .into_iter()
+            .map(|(s, e)| String::from_utf16_lossy(&utf[s..e]))
+            .collect()
+    }
+    fn wrap_ranges(&self, utf: &[u16], width: f32, size: u32) -> Vec<(usize, usize)> {
+        if utf.is_empty() {
+            return Vec::new();
+        }
         unsafe {
-            let utf: Vec<_> = text.encode_utf16().collect();
-            if utf.is_empty() {
-                return Vec::new();
-            }
             if let Ok(layout) = self
                 .dw
-                .CreateTextLayout(&utf, &self.fonts[&size], width, 100000.)
+                .CreateTextLayout(utf, &self.fonts[&size], width, 100000.)
             {
                 let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
                 let mut m = DWRITE_TEXT_METRICS::default();
@@ -202,18 +296,137 @@ impl Painter {
                             .take(actual as usize)
                             .map(|r| {
                                 let end = start + r.length as usize;
-                                let line = String::from_utf16_lossy(
-                                    &utf[start..end - r.newlineLength as usize],
-                                );
+                                let vis_end = end.saturating_sub(r.newlineLength as usize);
+                                let range = (start, vis_end);
                                 start = end;
-                                line
+                                range
                             })
                             .collect();
                     }
                 }
             }
-            text.lines().map(str::to_owned).collect()
         }
+        vec![(0, utf.len())]
+    }
+    pub fn hit_wrapped(
+        &self,
+        text: &str,
+        width: f32,
+        size: u32,
+        line_h: f32,
+        rx: f32,
+        ry: f32,
+    ) -> usize {
+        let utf: Vec<u16> = text.encode_utf16().collect();
+        let ranges = self.wrap_ranges(&utf, width, size);
+        if ranges.is_empty() {
+            return 0;
+        }
+        let row = (ry / line_h).floor().clamp(0., (ranges.len() - 1) as f32) as usize;
+        let (start, end) = ranges[row];
+        let line = &utf[start..end];
+        if line.is_empty() || rx <= 0. {
+            return start;
+        }
+        unsafe {
+            if let Ok(layout) = self
+                .dw
+                .CreateTextLayout(line, &self.fonts[&size], width, line_h)
+            {
+                let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                let mut trailing = windows::core::BOOL(0);
+                let mut inside = windows::core::BOOL(0);
+                let mut m = DWRITE_HIT_TEST_METRICS::default();
+                if layout
+                    .HitTestPoint(rx, line_h * 0.5, &mut trailing, &mut inside, &mut m)
+                    .is_ok()
+                {
+                    let pos = m.textPosition as usize
+                        + if trailing.as_bool() {
+                            m.length as usize
+                        } else {
+                            0
+                        };
+                    return (start + pos).min(end);
+                }
+            }
+        }
+        end
+    }
+    pub fn draw_selectable_lines(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        line_h: f32,
+        text: &str,
+        size: u32,
+        c: u32,
+        sel: Option<(usize, usize)>,
+    ) -> usize {
+        let utf: Vec<u16> = text.encode_utf16().collect();
+        let ranges = self.wrap_ranges(&utf, w, size);
+        let span = sel.and_then(|(a, b)| (a != b).then_some((a.min(b), a.max(b))));
+        unsafe {
+            let f = &self.fonts[&size];
+            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            for (k, &(start, end)) in ranges.iter().enumerate() {
+                let line = &utf[start..end];
+                let ly = y + k as f32 * line_h;
+                if let Some((lo, hi)) = span {
+                    let s0 = lo.max(start);
+                    let s1 = hi.min(end);
+                    if s0 < s1 && !line.is_empty() {
+                        if let Ok(layout) = self.dw.CreateTextLayout(line, f, w, line_h) {
+                            let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                            let mut x0 = 0.;
+                            let mut y0 = 0.;
+                            let mut m0 = DWRITE_HIT_TEST_METRICS::default();
+                            let _ = layout.HitTestTextPosition(
+                                (s0 - start) as u32,
+                                false,
+                                &mut x0,
+                                &mut y0,
+                                &mut m0,
+                            );
+                            let mut x1 = 0.;
+                            let mut y1 = 0.;
+                            let mut m1 = DWRITE_HIT_TEST_METRICS::default();
+                            let _ = layout.HitTestTextPosition(
+                                (s1 - start - 1) as u32,
+                                true,
+                                &mut x1,
+                                &mut y1,
+                                &mut m1,
+                            );
+                            let left = x0.min(x1).clamp(0., w);
+                            let right = x0.max(x1).clamp(0., w);
+                            if right > left {
+                                self.block(
+                                    x + left,
+                                    ly + 2.,
+                                    (right - left).max(2.),
+                                    line_h - 4.,
+                                    4.,
+                                    SELECTED,
+                                    0,
+                                );
+                            }
+                        }
+                    }
+                }
+                self.brush.SetColor(&color(c));
+                self.rt.DrawText(
+                    line,
+                    f,
+                    &rect(x, ly, w, line_h),
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+        ranges.len().max(1)
     }
     pub fn end(&self) -> Result<()> {
         unsafe { self.rt.EndDraw(None, None) }
@@ -256,7 +469,9 @@ impl Painter {
     }
     pub fn measure(&self, t: &str, size: u32) -> f32 {
         unsafe {
-            let utf: Vec<_> = t.encode_utf16().collect();
+            let mut utf = self.utf16.borrow_mut();
+            utf.clear();
+            utf.extend(t.encode_utf16());
             let mut m = DWRITE_TEXT_METRICS::default();
             if let Ok(layout) = self
                 .dw
@@ -328,8 +543,11 @@ impl Painter {
                 DWRITE_TEXT_ALIGNMENT_LEADING
             });
             self.brush.SetColor(&color(c));
+            let mut utf = self.utf16.borrow_mut();
+            utf.clear();
+            utf.extend(s.encode_utf16());
             self.rt.DrawText(
-                &s.encode_utf16().collect::<Vec<_>>(),
+                &utf,
                 f,
                 &rect(x, y, w, h),
                 &self.brush,
@@ -380,7 +598,7 @@ unsafe fn decode(wic: &IWICImagingFactory, bytes: &[u8], limit: u32) -> Result<P
     })
 }
 impl Painter {
-    unsafe fn upload(&self, p: Pixels) -> Result<ID2D1Bitmap> {
+    unsafe fn upload(&self, p: &Pixels) -> Result<ID2D1Bitmap> {
         self.rt.CreateBitmap(
             p.size,
             Some(p.data.as_ptr().cast()),
@@ -398,34 +616,26 @@ impl Painter {
 
     pub fn nav(&self, i: usize, on: bool, y: f32) {
         unsafe {
-            const PATHS: &[&[&[(f32, f32)]]] = include!("nav_paths.rs");
-            let c = if on { TEXT } else { DIM };
-            let scale = 22. / 24.;
-            let point = |(x, v): (f32, f32)| Vector2 {
-                X: 15. + scale * x,
-                Y: y + 9. + v * scale,
+            let Some(icon) = self.nav_icons.get(i) else {
+                return;
             };
+            let c = if on { TEXT } else { DIM };
             self.brush.SetColor(&color(c));
-            for path in PATHS[i] {
-                for pair in path.windows(2) {
-                    self.rt
-                        .DrawLine(point(pair[0]), point(pair[1]), &self.brush, 1.7, None);
-                }
-                for &v in *path {
-                    self.rt.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: point(v),
-                            radiusX: 0.85,
-                            radiusY: 0.85,
-                        },
-                        &self.brush,
-                    );
-                }
-            }
+            let mut prev = windows_numerics::Matrix3x2::default();
+            self.rt.GetTransform(&mut prev);
+            let moved = windows_numerics::Matrix3x2 {
+                M31: prev.M31 + 15.,
+                M32: prev.M32 + y + 9.,
+                ..prev
+            };
+            self.rt.SetTransform(&moved);
+            self.rt
+                .DrawGeometry(icon, &self.brush, 1.7, &self.nav_stroke);
             if i == 3 {
+                let c12 = 12. * (22. / 24.);
                 self.rt.DrawEllipse(
                     &D2D1_ELLIPSE {
-                        point: point((12., 12.)),
+                        point: Vector2 { X: c12, Y: c12 },
                         radiusX: 2.75,
                         radiusY: 2.75,
                     },
@@ -434,6 +644,7 @@ impl Painter {
                     None,
                 );
             }
+            self.rt.SetTransform(&prev);
         }
     }
     pub fn picture(
@@ -443,24 +654,34 @@ impl Painter {
         y: f32,
         w: f32,
         h: f32,
-        cover: Option<&Vec<u8>>,
+        cover: Option<&Pixels>,
         contain: bool,
     ) {
-        let (key, data) = match (key, cover) {
-            (key, Some(data)) => (key, data.as_slice()),
+        let key = match (key, cover) {
+            (key, Some(px)) => {
+                if !self.maps.contains_key(&key) {
+                    let Ok(b) = (unsafe { self.upload(px) }) else {
+                        return;
+                    };
+                    self.maps.insert(key, b);
+                }
+                key
+            }
             (BitmapKey::Cover(i), None) => {
                 let i = i % COVERS.len();
-                (BitmapKey::Demo(i), COVERS[i])
+                let key = BitmapKey::Demo(i);
+                if !self.maps.contains_key(&key) {
+                    let Ok(b) = (unsafe {
+                        decode(&self.wic, COVERS[i], 640).and_then(|px| self.upload(&px))
+                    }) else {
+                        return;
+                    };
+                    self.maps.insert(key, b);
+                }
+                key
             }
             _ => return,
         };
-        if !self.maps.contains_key(&key) {
-            let Ok(b) = (unsafe { decode(&self.wic, data, 640).and_then(|px| self.upload(px)) })
-            else {
-                return;
-            };
-            self.maps.insert(key, b);
-        }
         self.fitted(key, x, y, w, h, None, contain);
     }
     pub fn fitted(
@@ -540,7 +761,7 @@ impl Painter {
                 self.clips.insert(key, c);
             }
         }
-        if let Ok(b) = unsafe { self.upload(px) } {
+        if let Ok(b) = unsafe { self.upload(&px) } {
             self.maps.insert(key, b);
             true
         } else {
@@ -564,17 +785,55 @@ impl Painter {
                 .subsec_millis() as f32
                 / 1000.
         };
-        for i in 0..100 {
-            let a = (offset + i as f32 / 100.) * std::f32::consts::TAU;
-            let b = a + std::f32::consts::TAU / 100.;
-            self.line(
-                x + r * a.sin(),
-                y - r * a.cos(),
-                x + r * b.sin(),
-                y - r * b.cos(),
-                if i < pct.unwrap_or(26) { BLUE } else { BORDER },
-                3.,
-            );
+        let frac = pct.map(|n| n.min(100) as f32 / 100.).unwrap_or(0.26);
+        let ellipse = D2D1_ELLIPSE {
+            point: Vector2 { X: x, Y: y },
+            radiusX: r,
+            radiusY: r,
+        };
+        unsafe {
+            self.brush.SetColor(&color(BORDER));
+            self.rt.DrawEllipse(&ellipse, &self.brush, 3., None);
+            if frac >= 0.999 {
+                self.brush.SetColor(&color(BLUE));
+                self.rt.DrawEllipse(&ellipse, &self.brush, 3., None);
+            } else if frac > 0.001 {
+                let a0 = offset * std::f32::consts::TAU;
+                let a1 = (offset + frac) * std::f32::consts::TAU;
+                let p0 = Vector2 {
+                    X: x + r * a0.sin(),
+                    Y: y - r * a0.cos(),
+                };
+                let p1 = Vector2 {
+                    X: x + r * a1.sin(),
+                    Y: y - r * a1.cos(),
+                };
+                if let Ok(geom) = self.d2d.CreatePathGeometry() {
+                    if let Ok(sink) = geom.Open() {
+                        sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: p1,
+                            size: D2D_SIZE_F {
+                                width: r,
+                                height: r,
+                            },
+                            rotationAngle: 0.,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                            arcSize: if frac > 0.5 {
+                                D2D1_ARC_SIZE_LARGE
+                            } else {
+                                D2D1_ARC_SIZE_SMALL
+                            },
+                        });
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        if sink.Close().is_ok() {
+                            self.brush.SetColor(&color(BLUE));
+                            self.rt
+                                .DrawGeometry(&geom, &self.brush, 3., &self.nav_stroke);
+                        }
+                    }
+                }
+            }
         }
         if let Some(n) = pct {
             self.txt(
@@ -677,6 +936,10 @@ impl Painter {
     }
     pub fn clear_covers(&mut self) {
         self.maps.retain(|k, _| !matches!(k, BitmapKey::Cover(_)));
+    }
+    pub fn retain_tiles(&mut self, keep: impl Fn(usize) -> bool) {
+        self.maps
+            .retain(|key, _| !matches!(key, BitmapKey::Thumb(i) if !keep(*i)))
     }
     pub fn clear_tiles(&mut self) {
         self.maps.retain(|k, _| !matches!(k, BitmapKey::Thumb(_)))

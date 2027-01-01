@@ -33,7 +33,7 @@ def app(*args):
         raise
     folder = Path(tempfile.gettempdir()) / f'ehv-native-bench-{b.proc.pid}'
     try:
-        assert g.GetClassName(b.h) == 'EhViewerNative.Desktop'
+        assert g.GetClassName(b.h) == 'EhViewerNative.Bench'
         frame(100)
         yield folder
     finally:
@@ -66,10 +66,6 @@ def edit(i, value, masked=False):
         g.PostMessage(box, c.WM_KEYDOWN, c.VK_RETURN, 0)
     sleep(0.1)
     wait(lambda: not field())
-
-def apply():
-    click(766, 420)
-    sleep(0.45)
 
 def back():
     click(825, 665)
@@ -130,7 +126,7 @@ def search():
         print('enter-only history and favorite author search ok')
 
 def navigation():
-    with app():
+    with app() as profile:
         def capture(name):
             b.shot(name)
             with b.Image.open(root / 'bench' / name) as image:
@@ -159,6 +155,19 @@ def navigation():
         click(28, 29)
         click(28, 122)
         assert labels('queue-return.png') == selected
+        folder = profile / 'Downloads' / '已完成' / 'Volume 2'
+        folder.mkdir(parents=True)
+        for page in (2, 10):
+            b.Image.new('RGB', (240, 320), 'navy').save(folder / f'{page}.png')
+        click(350, 135)
+        sleep(0.6)
+        b.shot('queue-local.png')
+        click(165, 190)
+        frame(1)
+        b.key(c.VK_ESCAPE)
+        frame(100)
+        assert b.get_prop(b.h, 'NativeBenchQueue') == 1
+        print('local gallery list, reading and return ok')
         print('list navigation, queue filter and scroll restore ok')
 
     for x in (347, 460):
@@ -301,7 +310,6 @@ def panel():
         click(270, 680)
         click(905, 670)
         b.shot('desktop-confirm.png')
-        apply()
         wait(lambda: (parent / 'Vol-B').is_dir())
         assert len(list((parent / 'Vol-A').glob('*.jpg'))) == 50
         assert (parent / 'Vol-B' / '00000001.jpg').read_bytes() == originals[50].read_bytes()
@@ -323,9 +331,18 @@ def panel():
         sleep(0.35)
         edit((290, 669), 'Collected')
         b.shot('desktop-merge.png')
+        click(560, 678)
+        sleep(0.45)
+        click(908, 665)
+        sleep(0.25)
+        b.shot('desktop-merge-confirm.png')
+        b.key(c.VK_ESCAPE)
+        sleep(0.25)
+        assert not (parent / 'Collected').exists() and all(f.is_file() for f in originals)
+        click(560, 678)
+        sleep(0.45)
         click(908, 665)
         sleep(0.3)
-        apply()
         wait(lambda: (parent / 'Collected').is_dir())
         assert all(((parent / 'Collected' / f.name).read_bytes() == f.read_bytes() for f in originals))
         print('merge_byte_match', True)

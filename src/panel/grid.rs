@@ -103,7 +103,7 @@ impl Panel {
             );
             if n <= self.src().total {
                 p.fitted(
-                    BitmapKey::Thumb(k),
+                    BitmapKey::Thumb(self.at + k),
                     l + 4.,
                     t + 4.,
                     cw - 8.,

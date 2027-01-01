@@ -58,6 +58,7 @@ pub struct Settings {
     pub download_always_original: bool,
     /// Downloads page size.
     pub download_list_page_size: u32,
+    pub merge_keep_sources: bool,
     /// Show each download cover thumbnail on the Downloads page.
     pub download_show_thumb: bool,
     /// Move finished downloads from the default label to the "已完成" label.
@@ -128,6 +129,7 @@ impl Default for Settings {
             download_lookahead: false,
             download_always_original: false,
             download_list_page_size: 9,
+            merge_keep_sources: true,
             download_show_thumb: false,
             download_archive_completed: false,
             download_interval_secs: 5,

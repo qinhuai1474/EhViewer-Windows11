@@ -331,6 +331,12 @@ impl App {
     pub(super) unsafe fn book_keys(&mut self, h: HWND, key: VIRTUAL_KEY) {
         let v = &mut self.v;
         let s = &v.session;
+        if key == VK_C && GetKeyState(VK_CONTROL.0 as i32) < 0 {
+            if let Some(text) = v.detail_copy_text() {
+                copy_clipboard(h, &text);
+            }
+            return;
+        }
         if key == VK_ESCAPE {
             if s.menu != 0 {
                 v.session.menu = 0
@@ -381,7 +387,9 @@ impl App {
                             % 4
                     }
                     if let (Some(b), Some(book)) = (&self.backend, &v.session.book) {
-                        let _ = b.db.set_orientation(book.g.gid, i, entry.0, entry.1);
+                        if book.src.files.is_none() {
+                            let _ = b.db.set_orientation(book.g.gid, i, entry.0, entry.1);
+                        }
                     }
                 }
                 VK_T => self.scene(Bar),

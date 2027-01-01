@@ -25,6 +25,7 @@ pub enum Hit {
     Nav(usize),
     Dl(queue::Cmd),
     Cursor(i8),
+    LocalFolder,
     Search,
     Filter,
     Panel(panel::Op),
@@ -45,7 +46,7 @@ pub enum Hit {
 pub struct ListState {
     pub scroll: f32,
     pub items: Vec<ehviewer_native::client::data::GalleryInfo>,
-    pub covers: std::collections::HashMap<usize, Vec<u8>>,
+    pub covers: std::collections::HashMap<usize, Pixels>,
     pub generation: u64,
     pub nav: ehviewer_native::client::data::ListNav,
     pub list_page: usize,
@@ -56,12 +57,19 @@ pub struct ListState {
     pub requested: Option<String>,
 }
 #[derive(Default)]
+pub(crate) struct CardTextCache {
+    key: (u64, bool, bool, u32, bool),
+    titles: std::collections::HashMap<usize, (String, Vec<String>)>,
+    badges: std::collections::HashMap<u32, (String, f32)>,
+}
+#[derive(Default)]
 pub struct View {
     pub list: ListState,
     pub other: ListState,
     pub hot: bool,
 
     pub title_rows: std::cell::Cell<usize>,
+    pub(crate) card_cache: std::cell::RefCell<CardTextCache>,
     pub w: f32,
     pub h: f32,
     pub tab: usize,
@@ -574,8 +582,18 @@ impl View {
                 p.overlay(x + 6., b - 28., 55., 22., 11., INSET, 0.78);
                 p.txt(x + 6., b - 28., 55., 22., "已下载", 11, TEXT, true)
             }
-            let pages = format!("{} 页", g.pages);
-            let badge = p.measure(&pages, 11).ceil() + 14.;
+            let (pages, badge) = {
+                let mut cache = self.card_cache.borrow_mut();
+                if cache.badges.len() > 512 {
+                    cache.badges.clear();
+                }
+                let entry = cache.badges.entry(g.pages).or_insert_with(|| {
+                    let s = format!("{} 页", g.pages);
+                    let w = p.measure(&s, 11).ceil() + 14.;
+                    (s, w)
+                });
+                (entry.0.clone(), entry.1)
+            };
             p.overlay(x + cw - 6. - badge, b - 28., badge, 22., 8., INSET, 0.78);
             p.txt(
                 x + cw - 6. - badge,
@@ -643,18 +661,41 @@ impl View {
                 false,
             );
             let title = viewer::title(&g.title, g.title_jpn.as_deref(), self.prefs.jp);
-            for (row, line) in p.two_lines(title, cw - 22., 113).iter().take(2).enumerate() {
-                p.txt(
-                    x + 11.,
-                    b + 30. + 18. * row as f32,
-                    cw - 22.,
-                    18.,
-                    line,
-                    113,
-                    TEXT,
-                    false,
-                );
+            let cache_key = (
+                self.list.generation,
+                self.hot,
+                self.q.demo,
+                cw.to_bits(),
+                self.prefs.jp,
+            );
+            let mut cache = self.card_cache.borrow_mut();
+            if cache.key != cache_key {
+                cache.key = cache_key;
+                cache.titles.clear();
             }
+            let needs_wrap = cache
+                .titles
+                .get(&i)
+                .is_none_or(|(src, _)| src.as_str() != title);
+            if needs_wrap {
+                let wrapped = p.two_lines(title, cw - 22., 113);
+                cache.titles.insert(i, (title.to_owned(), wrapped));
+            }
+            if let Some((_, lines)) = cache.titles.get(&i) {
+                for (row, line) in lines.iter().take(2).enumerate() {
+                    p.txt(
+                        x + 11.,
+                        b + 30. + 18. * row as f32,
+                        cw - 22.,
+                        18.,
+                        line,
+                        113,
+                        TEXT,
+                        false,
+                    );
+                }
+            }
+            drop(cache);
             p.txt(
                 x + 11.,
                 b + 71.,
@@ -812,11 +853,11 @@ mod tests {
         assert!(v.select_list(true));
         v.list.generation = 3;
         v.list.scroll = 130.;
-        v.list_for(2).unwrap().covers.insert(0, vec![42]);
+        v.list_for(2).unwrap().covers.insert(0, Pixels::dummy(42));
         assert!(v.list.covers.is_empty());
         v.select_list(false);
         assert_eq!((v.list.scroll, v.list.list_page), (310., 3));
-        assert_eq!(v.list.covers[&0], vec![42]);
+        assert_eq!(v.list.covers[&0].native, (42, 42));
         v.list.generation = 4;
         assert!(v.list_for(2).is_none());
         assert_eq!(v.list_for(3).unwrap().scroll, 130.);

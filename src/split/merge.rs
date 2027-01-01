@@ -37,7 +37,9 @@ pub(super) fn merge(
     inputs: &[Input],
     name: &str,
     blocked: &HashSet<PathBuf>,
-) -> Result<PathBuf, String> {
+    db: &Db,
+    delete_sources: bool,
+) -> Result<(PathBuf, String), String> {
     if inputs.len() < 2 {
         return Err("请至少选择两个文件夹".into());
     }
@@ -117,12 +119,94 @@ pub(super) fn merge(
             return Err("同名文件夹已存在".into());
         }
         fs::rename(&tmp, &out).map_err(|_| "无法保存合集，源目录已保留")?;
-        Ok(out)
+        let status = if delete_sources {
+            match remove_verified(db, &out, inputs, &plan, total) {
+                Ok(()) => "原文件夹已删除",
+                Err(reason) => reason,
+            }
+        } else {
+            "原文件夹已保留"
+        };
+        Ok((out, format!("已合并，{status}")))
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&tmp);
     }
     result
+}
+
+// Never remove a source before the entire published collection matches.
+fn remove_verified(
+    db: &Db,
+    out: &Path,
+    inputs: &[Input],
+    plan: &[(PathBuf, Vec<String>)],
+    total: u32,
+) -> Result<(), &'static str> {
+    let changed = "原文件夹有变动或额外文件，全部保留";
+    let mismatch = "合集校验失败，原文件夹已保留";
+    let checked = gallery_source(out, true).ok_or(mismatch)?;
+    if checked.total != total || checked.gid != 0 || !normal_dir(out.parent().ok_or(mismatch)?) {
+        return Err(mismatch);
+    }
+    let pages = inspect_pages(out, Some(total), true).map_err(|_| mismatch)?;
+    let mut markers = Vec::new();
+    let mut next = 0;
+    for (input, (dir, exts)) in inputs.iter().zip(plan) {
+        if !gallery_source(dir, true).is_some_and(|s| s.gid == input.gid && s.total == input.total)
+            || inspect_pages(dir, Some(input.total), true).as_ref() != Ok(exts)
+        {
+            return Err(changed);
+        }
+        let marker = if input.gid != 0 {
+            Some(SPIDER_INFO_FILENAME)
+        } else if dir.join(MERGE_MARKER).try_exists().map_err(|_| changed)? {
+            Some(MERGE_MARKER)
+        } else {
+            None
+        };
+        if fs::read_dir(dir).map_err(|_| changed)?.count()
+            != exts.len() + usize::from(marker.is_some())
+        {
+            return Err(changed);
+        }
+        markers.push(marker);
+        for (i, ext) in exts.iter().enumerate() {
+            let src = dir.join(image_filename(i as u32, ext));
+            let dst = out.join(image_filename(next as u32, ext));
+            if pages.get(next) != Some(ext)
+                || fs::read(src).map_err(|_| mismatch)? != fs::read(dst).map_err(|_| mismatch)?
+            {
+                return Err(mismatch);
+            }
+            next += 1;
+        }
+    }
+    if next != pages.len() {
+        return Err(mismatch);
+    }
+    let partial = "部分原文件夹删除失败，请检查原目录";
+    let mut cleanup_failed = false;
+    for ((dir, exts), marker) in plan.iter().zip(markers) {
+        if !normal_dir(dir) || !normal_dir(out) {
+            return Err(partial);
+        }
+        for (i, ext) in exts.iter().enumerate() {
+            fs::remove_file(dir.join(image_filename(i as u32, ext))).map_err(|_| partial)?;
+        }
+        if let Some(marker) = marker {
+            fs::remove_file(dir.join(marker)).map_err(|_| partial)?;
+        }
+        fs::remove_dir(dir).map_err(|_| partial)?;
+        if db.removed_merge_folder(dir).is_err() {
+            cleanup_failed = true;
+        }
+    }
+    if cleanup_failed {
+        Err("原文件夹已删除，下载记录清理失败")
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -173,8 +257,10 @@ mod tests {
                 gid: 7,
             },
         ];
-        let run =
-            |items: &[Input], name: &str| merge(&root, "已完成", items, name, &HashSet::new());
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let run = |items: &[Input], name: &str| {
+            merge(&root, "已完成", items, name, &HashSet::new(), &db, false).map(|r| r.0)
+        };
         assert!(run(&inputs, "合集").is_err());
         assert!(!parent.join("合集").exists());
         fs::write(b.join("00000002.gif"), b"third").unwrap();
@@ -188,7 +274,9 @@ mod tests {
             "已完成",
             &inputs,
             "合集",
-            &HashSet::from([a.clone()])
+            &HashSet::from([a.clone()]),
+            &db,
+            true
         )
         .is_err());
         for bad in ["分卷", "../分卷"] {
@@ -204,6 +292,32 @@ mod tests {
         assert!(a.join("00000001.png").exists() && b.join(SPIDER_INFO_FILENAME).exists());
         assert!(!out.join(SPIDER_INFO_FILENAME).exists());
         assert_eq!(resolve(&root, "已完成", "合集", 0, 3).unwrap(), out);
+        let plan = [
+            (a.clone(), vec!["png".into()]),
+            (b.clone(), vec!["jpg".into(), "gif".into()]),
+        ];
+        fs::write(out.join("00000003.gif"), b"wrong").unwrap();
+        assert!(remove_verified(&db, &out, &inputs, &plan, 3).is_err());
+        assert!(a.join("00000001.png").exists() && b.join("00000002.gif").exists());
+        fs::write(b.join("extra.txt"), b"keep").unwrap();
+        let (_, msg) = merge(&root, "已完成", &inputs, "保护", &HashSet::new(), &db, true).unwrap();
+        assert!(msg.contains("全部保留") && a.exists() && b.exists());
+        fs::remove_file(b.join("extra.txt")).unwrap();
+        let (_, msg) = merge(
+            &root,
+            "已完成",
+            &inputs,
+            "删除测试",
+            &HashSet::new(),
+            &db,
+            true,
+        )
+        .unwrap();
+        assert!(msg.contains("已删除") && !a.exists() && !b.exists());
+        assert_eq!(
+            fs::read(parent.join("删除测试/00000003.gif")).unwrap(),
+            b"third"
+        );
         let parts = [
             Volume {
                 start: 1,

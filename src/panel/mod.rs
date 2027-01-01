@@ -67,9 +67,17 @@ pub enum Op {
 use Op::*;
 use Page::*;
 pub struct Line(pub String, pub String, pub Op);
+struct HomeCache {
+    key: (u64, u32, u32, usize, (bool, u8, u8, u32)),
+    measured: bool,
+    rows: Vec<Line>,
+    layout: dashboard::Layout,
+}
 #[derive(Default)]
 pub struct Panel {
     pub chip_widths: std::cell::RefCell<std::collections::HashMap<String, f32>>,
+    home_rev: std::cell::Cell<u64>,
+    home_cache: std::cell::RefCell<Option<HomeCache>>,
     pub s: Box<Settings>,
     pub page: Page,
     pub offset: usize,
@@ -107,6 +115,7 @@ pub struct Panel {
     pub worker: Option<tokio::task::JoinHandle<()>>,
     pub signature: Vec<u64>,
     pub loaded: bool,
+    refresh_tiles: bool,
     pub keep: bool,
     pub full_backup: bool,
     pub history: Vec<String>,
@@ -176,9 +185,62 @@ impl Panel {
             self.alphabetical = sort;
         }
     }
+    pub fn invalidate_home(&self) {
+        self.home_rev.set(self.home_rev.get().wrapping_add(1));
+        self.home_cache.borrow_mut().take();
+    }
+    pub fn with_home_layout<T>(
+        &self,
+        p: Option<&Painter>,
+        w: f32,
+        h: f32,
+        offset: usize,
+        prefs: &viewer::Prefs,
+        f: impl FnOnce(&[Line], &dashboard::Layout) -> T,
+    ) -> T {
+        let key = (
+            self.home_rev.get(),
+            w.to_bits(),
+            h.to_bits(),
+            offset,
+            (prefs.jp, prefs.direction, prefs.zoom, prefs.scale),
+        );
+        let mut cache = self.home_cache.borrow_mut();
+        let needs_build = match cache.as_ref() {
+            Some(c) if c.key == key => p.is_some() && !c.measured,
+            _ => true,
+        };
+        if needs_build {
+            let rows = self.page_lines(prefs, Home);
+            if let Some(painter) = p {
+                let mut widths = self.chip_widths.borrow_mut();
+                if widths.len() > rows.len() * 2 {
+                    widths.clear();
+                }
+                for Line(name, _, op) in &rows {
+                    if matches!(op, Chip(..)) && !widths.contains_key(name) {
+                        widths.insert(
+                            name.clone(),
+                            painter.measure(name.trim_start_matches("regex:"), 13).ceil() + 44.,
+                        );
+                    }
+                }
+            }
+            let layout = dashboard::Layout::new(&self.chip_widths.borrow(), &rows, w, h, offset);
+            *cache = Some(HomeCache {
+                key,
+                measured: p.is_some(),
+                rows,
+                layout,
+            });
+        }
+        let c = cache.as_ref().unwrap();
+        f(&c.rows, &c.layout)
+    }
     pub fn invalidate(&mut self) {
         self.epoch += 1;
         self.images.clear();
+        self.refresh_tiles = true;
         self.loaded = false
     }
     pub fn change(&mut self, page: Page) {
@@ -204,6 +266,7 @@ impl Panel {
             }
             Ok(Reply::Saved(s, msg)) => {
                 self.s = s;
+                self.invalidate_home();
                 self.note = msg;
                 if self.note.starts_with("已导入") {
                     prefs.apply_settings(&self.s);
@@ -261,6 +324,13 @@ impl Panel {
                 self.note = msg
             }
             Ok(Reply::Confirm(p, n, bytes, msg)) => self.ask(msg, Job::Import(p, n, bytes)),
+        }
+    }
+    fn confirm_count(&self) -> Option<usize> {
+        match &self.job {
+            Some(Job::Split(_, parts, false)) => Some(parts.len()),
+            Some(Job::Merge(rows, _, true)) => Some(rows.len()),
+            _ => None,
         }
     }
     fn ask(&mut self, msg: String, j: Job) {
@@ -591,14 +661,9 @@ impl Panel {
             return;
         }
         if self.page == Home {
-            self.offset = dashboard::Layout::new(
-                &self.chip_widths.borrow(),
-                &self.lines(p),
-                w,
-                h,
-                self.offset,
-            )
-            .scroll(self.offset, d);
+            self.offset = self.with_home_layout(None, w, h, self.offset, p, |_, layout| {
+                layout.scroll(self.offset, d)
+            });
         } else if self.page == Grid {
             self.at = self
                 .at
@@ -610,7 +675,11 @@ impl Panel {
                 .saturating_add_signed(d as isize)
                 .min(self.lines(p).len().saturating_sub(Self::limit(h)))
         }
-        self.invalidate()
+        if self.page == Grid {
+            self.loaded = false
+        } else {
+            self.invalidate()
+        }
     }
     fn note_color(&self) -> u32 {
         if !self.busy
@@ -670,7 +739,7 @@ impl Panel {
                 return Hit::None;
             }
             let x = x - left;
-            if matches!(self.job, Some(Job::Split(_, _, false))) && (20.0..176.).contains(&x) {
+            if self.confirm_count().is_some() && (20.0..176.).contains(&x) {
                 return Hit::Panel(if x < 98. {
                     Action("prev_parts")
                 } else {
@@ -712,9 +781,9 @@ impl Panel {
             if x >= w - 14. && self.menu.is_none() {
                 return Hit::Scroll;
             }
-            let rows = self.lines(p);
-            return dashboard::Layout::new(&self.chip_widths.borrow(), &rows, w, h, self.offset)
-                .hit_menu(&rows, x, y, h, self.menu);
+            return self.with_home_layout(None, w, h, self.offset, p, |rows, layout| {
+                layout.hit_menu(rows, x, y, h, self.menu)
+            });
         } else if y > h - 60. {
             if x > w - 173. && !self.primary().is_empty() {
                 Apply
@@ -791,9 +860,9 @@ impl Panel {
             Field("cookies" | "import") => return None,
             Field(k) if multiline(k) && !add_field(k) => return None,
             Number(_) | Field(_) if self.page == Home => {
-                let rows = self.lines(prefs);
-                dashboard::Layout::new(&self.chip_widths.borrow(), &rows, w, h, self.offset)
-                    .field_rect(&rows, op)?
+                self.with_home_layout(None, w, h, self.offset, prefs, |rows, layout| {
+                    layout.field_rect(rows, op)
+                })?
             }
             _ => return None,
         })
@@ -818,14 +887,20 @@ impl Panel {
                 .iter()
                 .skip(q.window(h).start)
                 .take(q.window(h).len())
-                .map(|&i| q.rows[i].gid)
+                .map(|&i| {
+                    if q.local {
+                        u64::MAX - i as u64
+                    } else {
+                        q.rows[i].gid
+                    }
+                })
                 .collect()
         } else {
             vec![]
         };
         if matches!(self.page, Split | Merge) && self.list_height != h as usize {
             self.list_height = h as usize;
-            self.invalidate()
+            self.loaded = false
         }
         if self.signature != signature {
             self.signature = signature;
@@ -835,37 +910,57 @@ impl Panel {
             if let Some(t) = self.worker.take() {
                 t.abort()
             }
-            p.clear_tiles();
+            if std::mem::take(&mut self.refresh_tiles) {
+                p.clear_tiles();
+            }
             self.loaded = true;
             let mut rows = vec![];
             if tab == 3 {
                 match self.page {
                     Grid => {
-                        for n in self.at + 1..=(self.at + 12).min(self.src().total as usize) {
-                            rows.push((self.src().clone(), n as u32))
+                        let start = self.at.saturating_sub(12);
+                        let end = (self.at + 24).min(self.src().total as usize);
+                        p.retain_tiles(|i| (start..end).contains(&i));
+                        for i in (self.at..end).chain(start..self.at) {
+                            if !p.ready(BitmapKey::Thumb(i)) {
+                                rows.push((i, self.src().clone(), (i + 1) as u32))
+                            }
                         }
                     }
-                    Split | Merge => rows.extend(
-                        self.sources_window(h)
-                            .0
-                            .into_iter()
-                            .map(|i| (self.rows[i].clone(), 1)),
-                    ),
+                    Split | Merge => {
+                        let mut seen = HashSet::new();
+                        for i in self.sources_window(h).0 {
+                            if seen.insert(i) && !p.ready(BitmapKey::Thumb(i)) {
+                                rows.push((i, self.rows[i].clone(), 1))
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
-            let tasks = self
-                .signature
-                .iter()
-                .filter_map(|gid| {
-                    q.rows
-                        .iter()
-                        .find(|r| r.gid == *gid)
-                        .map(|r| (*gid, r.thumb.clone()))
-                })
-                .collect::<Vec<_>>();
-            if !rows.is_empty() || !tasks.is_empty() {
-                self.worker = Some(b.tiles(self.epoch, rows, tasks))
+            if queue && q.local {
+                let paths = q
+                    .filtered
+                    .iter()
+                    .skip(q.window(h).start)
+                    .take(q.window(h).len())
+                    .map(|&i| q.galleries[i].cover.clone())
+                    .collect();
+                self.worker = Some(b.local_covers(self.epoch, paths));
+            } else {
+                let tasks = self
+                    .signature
+                    .iter()
+                    .filter_map(|gid| {
+                        q.rows
+                            .iter()
+                            .find(|r| r.gid == *gid)
+                            .map(|r| (*gid, r.thumb.clone()))
+                    })
+                    .collect::<Vec<_>>();
+                if !rows.is_empty() || !tasks.is_empty() {
+                    self.worker = Some(b.tiles(self.epoch, rows, tasks))
+                }
             }
         }
         for (i, px) in self.images.drain(..) {

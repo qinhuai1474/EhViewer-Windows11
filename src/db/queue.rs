@@ -155,6 +155,15 @@ impl Db {
         Ok(())
     }
     // Forget only the removed location. Historical download reminders survive.
+    // Split volumes may have no gallery ID. Match only the removed location.
+    pub(crate) fn removed_merge_folder(&self, path: &Path) -> Result<()> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("UPDATE downloaded_history SET folder='' WHERE folder=?1", [relative(path)])?;
+        tx.execute("DELETE FROM downloads WHERE dir=?1 AND state=3", [path.to_string_lossy()])?;
+        tx.commit()
+    }
+
     pub(crate) fn removed_folder(&self, gid: u64, path: &Path, explicit_delete: bool) -> Result<()> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction()?;
@@ -189,7 +198,7 @@ fn deleted_folder_retains_history_and_protects_new_task() {
     db.removed_folder(9, Path::new("root/label/other"), false).unwrap();
     assert_eq!(folder(), relative(dir));
     assert!(db.get_download(9).unwrap().is_some());
-    db.removed_folder(9, dir, false).unwrap();
+    db.removed_merge_folder(dir).unwrap();
     assert_eq!(folder(), "");
     assert_eq!(db.history_hits(vec![9]).unwrap(), [9]);
     assert!(db.get_download(9).unwrap().is_none());

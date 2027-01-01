@@ -39,6 +39,20 @@ impl App {
                         SetTimer(Some(h), timer::DOWNLOAD_ERROR, 1400, None);
                     }
                 }
+                Update::Local(id, result) => {
+                    let q = &mut v.q;
+                    if id == q.scan {
+                        q.scanning = false;
+                        match result {
+                            Ok(list) => q.galleries = list,
+                            Err(msg) => q.scan_error = Some(msg),
+                        }
+                        if q.local {
+                            q.filter(true);
+                            v.panel.invalidate();
+                        }
+                    }
+                }
                 Update::Queue(r) => v.q.replace(r),
                 Update::Bytes(id, n) => v.q.bytes(id, n),
                 Update::Progress(id, n, t) => v.q.progress(id, n, t),
@@ -176,7 +190,19 @@ impl App {
         let q = &mut self.v.q;
         q.notice.clear();
         match c {
+            Local => {
+                if !q.local {
+                    q.query.clear();
+                }
+                q.scan_local(b)
+            }
+            ReadLocal(i) => {
+                if let Some(dir) = q.galleries.get(i).map(|g| g.dir.clone()) {
+                    self.open_local(&dir)
+                }
+            }
             Status(i) => {
+                q.local = false;
                 q.status = i;
                 q.label = 0;
                 q.query.clear();
@@ -188,6 +214,7 @@ impl App {
             }
             CloseLabels => q.menu = None,
             SelectLabel(i) => {
+                q.local = false;
                 q.menu = None;
                 q.label = i;
                 q.filter(true)
@@ -240,6 +267,7 @@ impl App {
                 q.selecting = !q.selecting;
                 q.selected.clear()
             }
+            All if q.local => {}
             All => q.selected = q.filtered.iter().map(|&i| q.rows[i].gid).collect(),
             Page(d) => q.turn(d, self.v.h),
             Details => {

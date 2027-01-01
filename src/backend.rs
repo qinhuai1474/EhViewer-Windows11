@@ -19,6 +19,7 @@ use tokio::runtime::Runtime;
 
 pub const WAKE: u32 = WM_APP + 10;
 pub enum Update {
+    Local(u64, std::result::Result<Vec<LocalGallery>, &'static str>),
     Added(u64, bool),
     Bytes(u64, usize),
     Queue(Vec<DownloadRow>),
@@ -28,7 +29,7 @@ pub enum Update {
     Cards(u64, Vec<GalleryInfo>, client::data::ListNav),
     Failed(u64, String),
     Titles(u64, Vec<(u64, String)>),
-    Cover(u64, usize, Vec<u8>),
+    Cover(u64, usize, Pixels),
     Admin(std::result::Result<admin::Reply, String>, bool),
     Tiles(u64, usize, Pixels),
     Book(u64, viewer::Message),
@@ -213,7 +214,14 @@ impl Backend {
             .write(true)
             .truncate(false)
             .share_mode(0)
-            .open(root.join("instance.lock"))?;
+            .open(root.join("instance.lock"))
+            .map_err(|e| {
+                if e.raw_os_error() == Some(32) {
+                    anyhow::anyhow!("profile already open")
+                } else {
+                    e.into()
+                }
+            })?;
         let file = root.join("settings.json");
         let mut s = Settings::load(&file)?;
         let folder = if demo {
@@ -612,7 +620,15 @@ impl Backend {
                             }
                             if let Ok(data) = client::client::get_thumbnail(&u, &visible).await {
                                 if visible() && data.len() <= 4 * 1024 * 1024 {
-                                    ui.post(Update::Cover(gen, index, data));
+                                    if let Ok(Some(px)) = tokio::task::spawn_blocking(move || {
+                                        render::pixels(&data, 640)
+                                    })
+                                    .await
+                                    {
+                                        if visible() {
+                                            ui.post(Update::Cover(gen, index, px));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -649,11 +665,12 @@ pub(super) fn gallery_link(text: &str, site: u8) -> Option<(u64, String)> {
 
 #[path = "reading.rs"]
 mod reading;
+pub(crate) use reading::{local_files, LocalGallery};
 impl Backend {
     pub fn tiles(
         &self,
         epoch: u64,
-        rows: Vec<(ehviewer_native::split::Source, u32)>,
+        rows: Vec<(usize, ehviewer_native::split::Source, u32)>,
         queue: Vec<(u64, String)>,
     ) -> tokio::task::JoinHandle<()> {
         let root = self.folder.clone();
@@ -662,7 +679,7 @@ impl Backend {
         let demo = self.demo;
         let ev = self.events.clone();
         self.runtime.spawn(async move {
-            for (i, (s, n)) in rows.into_iter().enumerate() {
+            for (i, s, n) in rows {
                 let path = root.clone();
                 if let Ok(Some(px)) = tokio::task::spawn_blocking(move || {
                     let data = ehviewer_native::split::thumbnail(&path, &s, n).ok()?;

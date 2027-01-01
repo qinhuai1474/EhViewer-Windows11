@@ -184,7 +184,7 @@ impl Panel {
             .offset
             .saturating_add_signed(d as isize)
             .min(len.saturating_sub(count));
-        self.invalidate()
+        self.loaded = false
     }
     pub(super) fn arrange(
         &self,
@@ -524,7 +524,7 @@ impl Panel {
                 )
             }
             let x = if merge { 123. } else { 95. };
-            s.cover(k, x, y + 5.);
+            s.cover(i, x, y + 5.);
             s.label(
                 x + 70.,
                 y,
@@ -574,7 +574,7 @@ impl Panel {
                 let pos = k + start;
                 let y = 118. + k as f32 * 94.;
                 s.label(mid + 10., y, 30., 90., &(pos + 1).to_string(), 13, BLUE);
-                s.cover(n + k, mid + 39., y + 5.);
+                s.cover(i, mid + 39., y + 5.);
                 s.label(
                     mid + 108.,
                     y + 18.,
@@ -627,15 +627,42 @@ impl Panel {
                 Field("name"),
                 false,
             );
-            s.label(
-                mid + 8.,
-                h - 57.,
-                right - mid - 144.,
-                34.,
-                &format!("保存至「{}」 · 保留原文件夹", self.label),
-                13,
-                DIM,
-            );
+            let keep = self.s.merge_keep_sources;
+            s.area(mid, h - 57., 142., 34., Action("merge_keep"));
+            if let Some(p) = s.paint {
+                p.checkbox(mid + 6., h - 47., keep);
+                p.txt(
+                    mid + 28.,
+                    h - 57.,
+                    112.,
+                    34.,
+                    "保留原文件夹",
+                    14,
+                    TEXT,
+                    false,
+                );
+            }
+            if keep {
+                s.label(
+                    mid + 144.,
+                    h - 57.,
+                    (right - mid - 270.).max(0.),
+                    34.,
+                    &format!("保存至「{}」", self.label),
+                    13,
+                    DIM,
+                );
+            } else {
+                s.label(
+                    mid,
+                    h - 72.,
+                    right - mid,
+                    18.,
+                    "合并校验通过后永久删除原文件夹",
+                    13,
+                    ATTENTION,
+                );
+            }
             s.btn(right - 120., h - 57., 120., "合并", Apply, true)
         }
         if self.menu == Some("folders") {
@@ -914,6 +941,18 @@ mod tests {
         p.page = Merge;
         p.order = vec![7, 3];
         p
+    }
+    #[test]
+    fn selection_preserves_thumbnail_generation() {
+        let mut p = panel();
+        p.refresh_tiles = false;
+        let epoch = p.epoch;
+        p.toggle_source(2, 720.).unwrap();
+        assert!(p.order.contains(&2));
+        p.toggle_source(2, 720.).unwrap();
+        assert!(!p.order.contains(&2));
+        assert_eq!(epoch, p.epoch);
+        assert!(!p.refresh_tiles);
     }
     #[test]
     fn filtered_sources_keep_original_indices_and_order() {

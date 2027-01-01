@@ -201,14 +201,14 @@ impl App {
                 if t == Target::Queue {
                     v.q.scroll_pixels(n, v.h)
                 } else {
-                    let max = dashboard::Layout::new(
-                        &v.panel.chip_widths.borrow(),
-                        &v.panel.lines(&v.prefs),
+                    let max = v.panel.with_home_layout(
+                        None,
                         v.w,
                         v.h,
-                        0,
-                    )
-                    .max;
+                        v.panel.offset,
+                        &v.prefs,
+                        |_, layout| layout.max,
+                    );
                     v.panel.offset = v.panel.offset.min(max).saturating_add_signed(n).min(max);
                 }
             }

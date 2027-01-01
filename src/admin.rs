@@ -23,7 +23,7 @@ pub enum Job {
     Rename(Option<Vec<usize>>),
     List(bool),
     Split(Source, Vec<Volume>, bool),
-    Merge(Vec<Source>, String),
+    Merge(Vec<Source>, String, bool),
     Export(bool),
     Inspect(PathBuf),
     Import(PathBuf, usize, Vec<u8>),
@@ -354,12 +354,11 @@ impl Service {
                             m.while_idle(|| split::run(&db, &root, &src, &parts, !keep))?;
                         Ok(Reply::Output(result.message, PathBuf::from(result.output)))
                     }
-                    Merge(rows, name) => {
-                        m.while_idle(|| split::combine(&root, &db, &rows, &name))?;
-                        Ok(Reply::Output(
-                            "已合并，原目录已保留".into(),
-                            root.join(&rows[0].label).join(name),
-                        ))
+                    Merge(rows, name, delete_sources) => {
+                        let (path, msg) = m.while_idle(|| {
+                            split::combine(&root, &db, &rows, &name, delete_sources)
+                        })?;
+                        Ok(Reply::Output(msg, path))
                     }
                     Export(full) => export(&file, &s, &db, full),
                     Inspect(p) => {

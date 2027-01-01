@@ -24,7 +24,7 @@ Check the target directory before renaming folders. A full scan can include fold
 
 ## Splitting galleries
 
-The app remembers whether to keep the original collection. If you clear this option, a successful split permanently deletes the original after verification. Merging keeps the source folders.
+The app remembers whether to keep the original collection. If you clear this option, a successful split permanently deletes the original after verification. Merging has a separate remembered option, enabled by default. Clearing it and confirming permanently deletes source folders after the merged pages are verified.
 
 ## Restoring backups
 

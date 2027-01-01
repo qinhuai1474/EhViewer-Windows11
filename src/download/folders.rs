@@ -60,7 +60,13 @@ pub(super) fn remove(db: &Db, root: &Path, gid: u64, erase: bool) -> Result<(), 
             let path = location(root, &rec);
             if path.try_exists().map_err(|_| "无法检查下载目录")? {
                 let name = gallery_dir_name(gid, &rec.title);
-                if path.file_name() != Some(std::ffi::OsStr::new(&name))
+                let in_root = root
+                    .canonicalize()
+                    .ok()
+                    .zip(path.canonicalize().ok())
+                    .is_some_and(|(base, dir)| dir.starts_with(&base) && dir != base);
+                if !in_root
+                    || path.file_name() != Some(std::ffi::OsStr::new(&name))
                     || !path.is_dir()
                     || path.is_symlink()
                 {
@@ -69,9 +75,60 @@ pub(super) fn remove(db: &Db, root: &Path, gid: u64, erase: bool) -> Result<(), 
                 fs::remove_dir_all(&path)
                     .map_err(|_| "文件未能全部删除，已保留记录，请检查文件占用后重试")?;
             }
-            return db.removed_folder(gid, &path, true).map_err(|_| "移除下载记录失败".into());
+            return db
+                .removed_folder(gid, &path, true)
+                .map_err(|_| "移除下载记录失败".into());
         }
     }
     db.delete_download(gid)
         .map_err(|_| "移除下载记录失败".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::DownloadRecord;
+
+    #[test]
+    fn remove_rejects_folder_outside_download_root() {
+        let base = std::env::temp_dir().join(format!("eh_folders_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("downloads");
+        let outside = base.join("outside");
+        let name = gallery_dir_name(42, "Sample");
+        let valid_dir = root.join(&name);
+        let foreign_dir = outside.join(&name);
+        fs::create_dir_all(&valid_dir).unwrap();
+        fs::create_dir_all(&foreign_dir).unwrap();
+
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let mut rec = DownloadRecord {
+            gid: 42,
+            token: "abc".into(),
+            title: "Sample".into(),
+            label: String::new(),
+            artist: String::new(),
+            artist_from_tag: false,
+            language: String::new(),
+            group: String::new(),
+            thumb: String::new(),
+            state: 0,
+            total: 1,
+            complete: 1,
+            dir: foreign_dir.to_string_lossy().into_owned(),
+            url: String::new(),
+        };
+        db.upsert_download(&rec).unwrap();
+        assert!(remove(&db, &root, 42, true).is_err());
+        assert!(foreign_dir.is_dir());
+        assert!(db.get_download(42).unwrap().is_some());
+
+        rec.dir = valid_dir.to_string_lossy().into_owned();
+        db.upsert_download(&rec).unwrap();
+        assert!(remove(&db, &root, 42, true).is_ok());
+        assert!(!valid_dir.exists());
+        assert!(db.get_download(42).unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

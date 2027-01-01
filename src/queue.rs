@@ -9,6 +9,12 @@ const CAP: [&str; 6] = ["共", "已完成", "下载中", "等待", "已暂停", 
 #[derive(Default)]
 pub struct Queue {
     pub rows: Vec<DownloadRow>,
+    pub local: bool,
+    pub local_root: Option<PathBuf>,
+    pub galleries: Vec<backend::LocalGallery>,
+    pub scan: u64,
+    pub scanning: bool,
+    pub scan_error: Option<&'static str>,
     pub filtered: Vec<usize>,
     pub selected: HashSet<u64>,
     pub selecting: bool,
@@ -50,6 +56,8 @@ fn label(row: &DownloadRow) -> &str {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Cmd {
     Status(usize),
+    Local,
+    ReadLocal(usize),
     Label,
     SelectLabel(usize),
     CloseLabels,
@@ -73,6 +81,38 @@ const BATCH_BUTTONS: [(&str, Cmd); 5] = [
     ("继续", Cmd::Task(Action::Resume, 0)),
 ];
 impl Queue {
+    fn chip(&self, i: usize) -> Cmd {
+        if i < 3 {
+            Cmd::SelectLabel(i)
+        } else if i == 3 {
+            Cmd::Local
+        } else {
+            Cmd::SelectLabel(i - 1)
+        }
+    }
+    fn overflow(&self) -> bool {
+        self.chips.len() < self.labels.len() + usize::from(self.labels.len() >= 3)
+    }
+    pub fn scan_local(&mut self, b: &backend::Backend) {
+        self.local = true;
+        self.menu = None;
+        self.selecting = false;
+        self.selected.clear();
+        self.status = 0;
+        self.label = 0;
+        self.galleries.clear();
+        self.scan += 1;
+        self.scanning = true;
+        self.scan_error = None;
+        self.filter(true);
+        b.scan_local(
+            self.scan,
+            self.local_root
+                .clone()
+                .unwrap_or_else(|| b.folder.join("已完成")),
+        );
+    }
+
     pub fn batch_targets(&self, a: Action) -> impl Iterator<Item = u64> + '_ {
         self.rows
             .iter()
@@ -148,6 +188,16 @@ impl Queue {
         }
         self.filtered.clear();
         let q = self.query.to_lowercase();
+        if self.local {
+            self.filtered.extend(
+                self.galleries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| g.title.to_lowercase().contains(&q))
+                    .map(|(i, _)| i),
+            );
+            return;
+        }
         for (i, r) in self.rows.iter().enumerate() {
             if self.status != 0 && self.status != state(r) {
                 continue;
@@ -183,11 +233,22 @@ impl Queue {
             *counts.entry(label(r)).or_insert(0usize) += 1;
         }
         let (mut x, mut y) = (76., 121.);
-        for (i, t) in self.labels.iter().enumerate() {
-            let text = if i == 0 {
-                t.clone()
+        for i in 0..self.labels.len() + usize::from(self.labels.len() >= 3) {
+            let cmd = self.chip(i);
+            let t = match cmd {
+                Cmd::SelectLabel(j) => &self.labels[j],
+                _ => "本地",
+            };
+            let text = if cmd == Cmd::Local {
+                if self.scanning || self.scan == 0 {
+                    t.to_owned()
+                } else {
+                    format!("本地  {}", self.galleries.len())
+                }
+            } else if i == 0 {
+                t.to_owned()
             } else {
-                format!("{}  {}", t, counts.get(t.as_str()).copied().unwrap_or(0))
+                format!("{}  {}", t, counts.get(t).copied().unwrap_or(0))
             };
             let width = (text
                 .chars()
@@ -200,7 +261,7 @@ impl Queue {
                 y += 35.;
             }
             if y > h - 220. {
-                self.chips.truncate(3);
+                self.chips.truncate(4);
                 y = 121.;
                 break;
             }
@@ -379,7 +440,17 @@ impl Queue {
                 return Hit::None;
             }
         } else if y >= h - 52. {
-            if x > w - 138. {
+            if self.local && x > w - 223. {
+                return if !self.demo
+                    && (w - 120. ..w - 24.).contains(&x)
+                    && y < h - 11.
+                    && y >= h - 42.
+                {
+                    Hit::LocalFolder
+                } else {
+                    Hit::None
+                };
+            } else if x > w - 138. {
                 if self.failures.is_empty() {
                     return Hit::None;
                 }
@@ -426,8 +497,8 @@ impl Queue {
                 .iter()
                 .position(|(l, t, span, _)| x >= *l && x < l + span && y >= *t && y < t + 29.)
             {
-                SelectLabel(i)
-            } else if self.chips.len() < self.labels.len() && x >= 350. && x < 500. {
+                self.chip(i)
+            } else if self.overflow() && x >= 450. && x < 570. {
                 Label
             } else if x >= w - 310. && y < 152. {
                 Search
@@ -449,6 +520,9 @@ impl Queue {
             let Some(&j) = self.filtered.get(start + k) else {
                 return Hit::None;
             };
+            if self.local {
+                return Hit::Dl(ReadLocal(j));
+            }
             let r = &self.rows[j];
             let button_y = (local % pitch - center).abs() < 15.5;
             if button_y && (w - 91. ..w - 39.).contains(&x) {
@@ -488,7 +562,6 @@ impl Queue {
         let button =
             |x, y, width, text: &str, cmd, danger| button(p, hover, x, y, width, text, cmd, danger);
         p.txt(76., 17., 132., 32., "下载", 22, TEXT, false);
-
         for i in 0..6 {
             let x = self.status_x(i);
             let span = self.status_x(i + 1) - x - 10.;
@@ -516,7 +589,13 @@ impl Queue {
         p.txt(w - 360., 72., 336., 32., &self.rate(), 12, DIM, true);
         if !self.chips.is_empty() {
             for (i, (x, y, width, t)) in self.chips.iter().enumerate() {
-                let on = self.label == i || hover == Hit::Dl(SelectLabel(i));
+                let cmd = self.chip(i);
+                let on =
+                    cmd == if self.local {
+                        Local
+                    } else {
+                        SelectLabel(self.label)
+                    } || hover == Hit::Dl(cmd);
                 p.block(
                     *x,
                     *y,
@@ -529,11 +608,11 @@ impl Queue {
                 p.txt(*x, *y, *width, 29., t, 13, TEXT, true);
             }
         }
-        if self.chips.len() < self.labels.len() {
+        if self.overflow() {
             button(
-                350.,
+                450.,
                 119.,
-                150.,
+                120.,
                 &format!(
                     "{} ",
                     if self.label >= 3 {
@@ -566,7 +645,11 @@ impl Queue {
                 260.,
                 32.,
                 if self.query.is_empty() {
-                    "搜索标题 / 标签 / gid…"
+                    if self.local {
+                        "搜索画廊…"
+                    } else {
+                        "搜索标题 / 标签 / gid…"
+                    }
                 } else {
                     &self.query
                 },
@@ -585,7 +668,17 @@ impl Queue {
                 180. + self.extra,
                 w - 100.,
                 40.,
-                if self.rows.is_empty() {
+                if self.local {
+                    if self.scanning {
+                        "正在读取…"
+                    } else {
+                        self.scan_error.unwrap_or(if self.galleries.is_empty() {
+                            "暂无本地画廊"
+                        } else {
+                            "没有匹配的画廊"
+                        })
+                    }
+                } else if self.rows.is_empty() {
                     "暂无下载"
                 } else {
                     "没有匹配的下载"
@@ -602,8 +695,38 @@ impl Queue {
             .take(self.window(h).len())
             .enumerate()
         {
-            let r = &self.rows[idx];
             let y = 166. + self.extra + k as f32 * rh - (self.offset(h) % self.pitch()) as f32;
+            if self.local {
+                let g = &self.galleries[idx];
+                let bg = if hover == Hit::Dl(ReadLocal(idx)) {
+                    HOVER
+                } else {
+                    PANEL
+                };
+                p.block(76., y, w - 100., rh - 10., 8., bg, BORDER);
+                let mut x = 91.;
+                if self.options.thumb {
+                    p.block(x, y + 11., 56., 72., 6., HOVER, 0);
+                    if p.ready(BitmapKey::Thumb(k)) {
+                        p.fitted(BitmapKey::Thumb(k), x, y + 11., 56., 72., None, false);
+                        p.rounded_mask(x, y + 11., 56., 72., bg);
+                    }
+                    x += 68.;
+                }
+                p.txt(x, y, w - x - 140., rh - 10., &g.title, 14, TEXT, false);
+                p.txt(
+                    w - 128.,
+                    y,
+                    94.,
+                    rh - 10.,
+                    &format!("{} 页", g.pages),
+                    13,
+                    DIM,
+                    true,
+                );
+                continue;
+            }
+            let r = &self.rows[idx];
             let selected = self.selected.contains(&r.gid);
             p.block(
                 76.,
@@ -784,52 +907,65 @@ impl Queue {
             DIM,
             true,
         );
-        if self.selecting {
-            p.txt(
-                300.,
-                y,
-                (w - 834.).max(0.),
-                31.,
-                &format!("已选 {} 项", self.selected.len()),
-                13,
-                BLUE,
-                true,
-            );
-            p.line(w - 223., y + 4., w - 223., y + 27., BORDER, 1.);
-            for (i, (text, cmd)) in BATCH_BUTTONS.iter().enumerate() {
-                let x = w - 283. - i as f32 * 61.;
-                if self.enabled(*cmd) {
-                    button(x, y, 56., text, *cmd, i == 1)
-                } else {
-                    p.block(x, y, 56., 31., 6., PANEL, BORDER);
-                    p.txt(x, y, 56., 31., text, 13, DIM, true);
+        let caption = format!("失败详情（{}）", self.failures.len());
+        if self.local {
+            if !self.demo {
+                p.button(
+                    w - 120.,
+                    y,
+                    96.,
+                    "选择目录",
+                    hover == Hit::LocalFolder,
+                    false,
+                );
+            }
+        } else {
+            if self.selecting {
+                p.txt(
+                    300.,
+                    y,
+                    (w - 834.).max(0.),
+                    31.,
+                    &format!("已选 {} 项", self.selected.len()),
+                    13,
+                    BLUE,
+                    true,
+                );
+                p.line(w - 223., y + 4., w - 223., y + 27., BORDER, 1.);
+                for (i, (text, cmd)) in BATCH_BUTTONS.iter().enumerate() {
+                    let x = w - 283. - i as f32 * 61.;
+                    if self.enabled(*cmd) {
+                        button(x, y, 56., text, *cmd, i == 1)
+                    } else {
+                        p.block(x, y, 56., 31., 6., PANEL, BORDER);
+                        p.txt(x, y, 56., 31., text, 13, DIM, true);
+                    }
                 }
             }
-        }
-        if self.selecting {
-            p.block(
-                w - 219.,
-                y,
-                78.,
-                31.,
-                15.,
-                if hover == Hit::Dl(Batch) {
-                    ACCENT_SOFT_HOVER
-                } else {
-                    ACCENT_SOFT
-                },
-                BLUE,
-            );
-            p.txt(w - 219., y, 78., 31., "取消选择", 13, TEXT, true);
-        } else {
-            button(w - 219., y, 78., "批量选择", Batch, false);
-        }
-        let caption = format!("失败详情（{}）", self.failures.len());
-        if self.failures.is_empty() {
-            p.block(w - 135., y, 111., 31., 15., PANEL, BORDER);
-            p.txt(w - 135., y, 111., 31., &caption, 13, DIM, true);
-        } else {
-            button(w - 135., y, 111., &caption, Details, false);
+            if self.selecting {
+                p.block(
+                    w - 219.,
+                    y,
+                    78.,
+                    31.,
+                    15.,
+                    if hover == Hit::Dl(Batch) {
+                        ACCENT_SOFT_HOVER
+                    } else {
+                        ACCENT_SOFT
+                    },
+                    BLUE,
+                );
+                p.txt(w - 219., y, 78., 31., "取消选择", 13, TEXT, true);
+            } else {
+                button(w - 219., y, 78., "批量选择", Batch, false);
+            }
+            if self.failures.is_empty() {
+                p.block(w - 135., y, 111., 31., 15., PANEL, BORDER);
+                p.txt(w - 135., y, 111., 31., &caption, 13, DIM, true);
+            } else {
+                button(w - 135., y, 111., &caption, Details, false);
+            }
         }
         if let Some(start) = self.detail {
             let left = w / 2. - 320.;
@@ -1085,4 +1221,27 @@ fn batch_state_and_hit_targets_agree() {
     q.selected.extend([2, 3]);
     assert_eq!(q.batch_targets(Action::Pause).collect::<Vec<_>>(), [3]);
     assert_eq!(q.batch_targets(Action::Resume).collect::<Vec<_>>(), [2]);
+}
+
+#[test]
+fn local_chip_follows_completed_without_becoming_a_queue_label() {
+    let mut q = Queue::default();
+    q.replace(vec![]);
+    q.layout(1000., 720.);
+    assert_eq!(q.chips[3].3, "本地");
+    let (x, y, _, _) = q.chips[3];
+    assert_eq!(q.hit(1000., 720., x + 6., y + 5.), Hit::Dl(Cmd::Local));
+    assert!(!q.labels.iter().any(|s| s == "本地"));
+    q.local = true;
+    q.galleries.push(backend::LocalGallery {
+        title: "Vol2".into(),
+        dir: PathBuf::new(),
+        pages: 2,
+        cover: PathBuf::new(),
+    });
+    q.replace(vec![]);
+    assert_eq!(q.hit(1000., 720., 120., 182.), Hit::Dl(Cmd::ReadLocal(0)));
+    q.query = "other".into();
+    q.filter(true);
+    assert!(q.filtered.is_empty());
 }

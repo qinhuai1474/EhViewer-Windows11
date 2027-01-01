@@ -15,6 +15,7 @@ pub enum Act {
     Previews,
     Download,
     Title,
+    TitleText,
     Retry,
     Page(usize),
     Turn(i32),
@@ -73,6 +74,7 @@ impl Prefs {
     }
 }
 pub struct Source {
+    pub files: Option<Vec<PathBuf>>,
     pub path: Option<PathBuf>,
     pub gid: u64,
     pub token: String,
@@ -83,7 +85,7 @@ pub struct Source {
 pub type Crop = Option<[f32; 4]>;
 pub enum Message {
     PreviewSize(usize),
-    Cover(Vec<u8>),
+    Cover(Pixels),
     Percent(usize, u8),
     Detail(Box<GalleryDetail>),
     Error(&'static str),
@@ -107,9 +109,11 @@ pub struct Session {
     pub saved: Option<usize>,
     pub scale_drag: bool,
     pub last_tap: Option<(std::time::Instant, i32)>,
+    pub title_sel: Option<(usize, usize)>,
+    pub title_drag: bool,
 }
 pub struct Book {
-    pub cover: Option<Vec<u8>>,
+    pub cover: Option<Pixels>,
     pub pct: HashMap<usize, u8>,
     pub g: GalleryInfo,
     pub index: Option<usize>,
@@ -211,15 +215,41 @@ fn demo_detail(g: &GalleryInfo) -> GalleryDetail {
     }
 }
 impl App {
-    pub(super) fn open_gallery(&mut self, mut g: GalleryInfo, index: Option<usize>) {
+    pub(super) fn open_gallery(&mut self, g: GalleryInfo, index: Option<usize>) {
+        self.open_book(g, index, None)
+    }
+    pub(super) fn open_local(&mut self, dir: &Path) {
+        match backend::local_files(dir) {
+            Ok(files) => {
+                let g = GalleryInfo {
+                    title: dir
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    pages: files.len() as u32,
+                    ..Default::default()
+                };
+                self.open_book(g, None, Some(files));
+                self.v.jump(0);
+            }
+            Err(e) => self.v.alert = e.into(),
+        }
+    }
+    fn open_book(&mut self, mut g: GalleryInfo, index: Option<usize>, files: Option<Vec<PathBuf>>) {
+        let local = files.is_some();
         let b = self.backend.as_ref().unwrap();
-        let path = b
-            .directory(g.gid)
-            .or_else(|| if b.demo { self.samples.clone() } else { None });
-        if b.demo && self.samples.is_some() {
+        let path = if local {
+            None
+        } else {
+            b.directory(g.gid)
+                .or_else(|| if b.demo { self.samples.clone() } else { None })
+        };
+        if !local && b.demo && self.samples.is_some() {
             g.pages = COUNT as u32
         }
         let src = Arc::new(Source {
+            files,
             gid: g.gid,
             token: g.token.clone(),
             path,
@@ -235,19 +265,19 @@ impl App {
         let v = &mut self.v;
         v.q.notice.clear();
         v.total = g.pages.max(1) as usize;
-        let resume = if v.panel.s.reading_start_position == "first" {
+        let resume = if local || v.panel.s.reading_start_position == "first" {
             0
         } else {
             b.db.get_reading_progress(g.gid).unwrap_or(0) as usize
         };
         let serial = v.session.serial + 1;
-        let meta = b.demo.then(|| demo_detail(&g));
+        let meta = (b.demo && !local).then(|| demo_detail(&g));
         if let Some(d) = &meta {
             g.artist = d.artist.clone();
             g.circle = d.circle.clone();
             g.title_jpn = d.title_jpn.clone()
         }
-        let detail_task = (!b.demo).then(|| {
+        let detail_task = (!b.demo && !local).then(|| {
             b.details(
                 serial,
                 g.clone(),
@@ -255,7 +285,11 @@ impl App {
             )
         });
         v.session = Session {
-            rot: b.db.orientations(g.gid).unwrap_or_default(),
+            rot: if local {
+                HashMap::new()
+            } else {
+                b.db.orientations(g.gid).unwrap_or_default()
+            },
             serial,
             book: Some(Book {
                 cover: None,
@@ -291,7 +325,8 @@ impl App {
     pub(super) fn persist(&mut self) {
         let v = &mut self.v;
         if let (Some(b), Some(i), Some(book)) = (&self.backend, v.reader, &mut v.session.book) {
-            if v.session.saved != Some(i)
+            if book.src.files.is_none()
+                && v.session.saved != Some(i)
                 && b.db.save_reading_progress(book.g.gid, i as u32).is_ok()
             {
                 book.resume = i;
@@ -321,7 +356,7 @@ impl App {
         };
         v.session.menu = 0;
         v.session.last_tap = None;
-        if matches!(a, Read | Page(_) | Previews | Again(_)) {
+        if book.src.files.is_none() && matches!(a, Read | Page(_) | Previews | Again(_)) {
             if let Some(path) = b.directory(book.g.gid) {
                 if let Some(s) = Arc::get_mut(&mut book.src) {
                     s.path = Some(path)
@@ -329,6 +364,10 @@ impl App {
             }
         }
         match a {
+            Return if book.src.files.is_some() => {
+                self.close_scene();
+                return;
+            }
             Return => {
                 if v.reader.is_some() {
                     v.reader = None;
@@ -424,6 +463,7 @@ impl App {
                 v.session.hidden = !v.session.hidden;
                 return;
             }
+            TitleText => return,
         }
         if matches!(a, Title | Dir(_) | Zoom(_)) {
             self.save_prefs();

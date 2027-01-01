@@ -4,7 +4,7 @@ impl Panel {
         (((h - 50.).min(460.) - 154.) / 24.).floor().max(1.) as usize
     }
     pub(super) fn dialog(&self, w: f32, h: f32) -> (f32, f32, f32) {
-        let height = if matches!(self.job, Some(Job::Split(_, _, false))) {
+        let height = if self.confirm_count().is_some() {
             (h - 50.).min(460.)
         } else if matches!(self.edit,Some(Field(k)) if multiline(k)) {
             (h - 100.).min(480.)
@@ -19,17 +19,10 @@ impl Panel {
         if self.page == Grid {
             p.shade(w, h);
         } else if self.page == Rename {
-            let rows = self.page_lines(prefs, Home);
             p.txt(76., 14., 210., 42., "设置", 22, TEXT, false);
-            dashboard::Layout::new(&self.chip_widths.borrow(), &rows, w, h, self.home_offset).draw(
-                p,
-                &rows,
-                Hit::None,
-                w,
-                h,
-                self.home_offset,
-                None,
-            );
+            self.with_home_layout(Some(p), w, h, self.home_offset, prefs, |rows, layout| {
+                layout.draw(p, rows, Hit::None, w, h, self.home_offset, None);
+            });
             p.shade(w, h);
         }
         self.draw_base(p, w, h, if modal { Hit::None } else { hover }, prefs);
@@ -153,7 +146,7 @@ impl Panel {
                 button(20., 112., "浏览…", Browse, false)
             }
         } else {
-            if let Some(Job::Split(source, parts, false)) = &self.job {
+            if let Some(count) = self.confirm_count() {
                 let capacity = Self::confirm_capacity(h);
                 let first = self.confirm_start;
                 p.txt(
@@ -166,25 +159,41 @@ impl Panel {
                     DANGER,
                     false,
                 );
-                for (i, part) in parts.iter().enumerate().skip(first).take(capacity) {
-                    let end = parts
-                        .get(i + 1)
-                        .map(|p| p.start - 1)
-                        .unwrap_or(source.total);
+                for i in first..(first + capacity).min(count) {
                     let row = y + 80. + 24. * (i - first) as f32;
-                    p.txt(
-                        x + 22.,
-                        row,
-                        156.,
-                        23.,
-                        &format!("{:02} · {}–{}", i + 1, part.start, end),
-                        13,
-                        DIM,
-                        false,
-                    );
-                    p.txt(x + 180., row, 418., 23., &part.name, 13, TEXT, false);
+                    match &self.job {
+                        Some(Job::Split(source, parts, false)) => {
+                            let part = &parts[i];
+                            let end = parts
+                                .get(i + 1)
+                                .map(|p| p.start - 1)
+                                .unwrap_or(source.total);
+                            p.txt(
+                                x + 22.,
+                                row,
+                                156.,
+                                23.,
+                                &format!("{:02} · {}–{}", i + 1, part.start, end),
+                                13,
+                                DIM,
+                                false,
+                            );
+                            p.txt(x + 180., row, 418., 23., &part.name, 13, TEXT, false);
+                        }
+                        Some(Job::Merge(rows, _, true)) => p.txt(
+                            x + 22.,
+                            row,
+                            576.,
+                            23.,
+                            &format!("{} / {}", rows[i].label, rows[i].folder),
+                            13,
+                            TEXT,
+                            false,
+                        ),
+                        _ => {}
+                    }
                 }
-                if parts.len() > capacity {
+                if count > capacity {
                     button(20., 74., "上一页", Action("prev_parts"), false);
                     button(100., 74., "下一页", Action("next_parts"), false);
                     p.txt(
@@ -192,11 +201,7 @@ impl Panel {
                         bottom,
                         165.,
                         34.,
-                        &format!(
-                            "{} / {}",
-                            first / capacity + 1,
-                            parts.len().div_ceil(capacity)
-                        ),
+                        &format!("{} / {}", first / capacity + 1, count.div_ceil(capacity)),
                         13,
                         DIM,
                         false,
@@ -303,30 +308,9 @@ impl Panel {
                     false,
                 )
             }
-            let rows = self.lines(prefs);
-            {
-                let mut widths = self.chip_widths.borrow_mut();
-                if widths.len() > rows.len() * 2 {
-                    widths.clear();
-                }
-                for Line(name, _, op) in &rows {
-                    if matches!(op, Chip(..)) && !widths.contains_key(name) {
-                        widths.insert(
-                            name.clone(),
-                            p.measure(name.trim_start_matches("regex:"), 13).ceil() + 44.,
-                        );
-                    }
-                }
-            }
-            dashboard::Layout::new(&self.chip_widths.borrow(), &rows, w, h, self.offset).draw(
-                p,
-                &rows,
-                hover,
-                w,
-                h,
-                self.offset,
-                self.menu,
-            );
+            self.with_home_layout(Some(p), w, h, self.offset, prefs, |rows, layout| {
+                layout.draw(p, rows, hover, w, h, self.offset, self.menu);
+            });
             return;
         }
         {

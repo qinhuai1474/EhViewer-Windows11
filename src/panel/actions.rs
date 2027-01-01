@@ -16,6 +16,25 @@ pub fn starts(t: &str, total: u32) -> R<Vec<u32>> {
     Ok(pages)
 }
 impl Panel {
+    pub(super) fn toggle_source(&mut self, i: usize, h: f32) -> R<()> {
+        if let Some(at) = self.order.iter().position(|k| *k == i) {
+            self.order.remove(at);
+        } else if !self.order.is_empty() && self.rows[i].label != self.src().label {
+            return Err("请选择同一标签下的画廊".into());
+        } else {
+            if self.order.is_empty() && self.name.is_empty() {
+                self.name = format!(
+                    "{} 合集",
+                    self.rows[i].title.chars().take(250).collect::<String>()
+                )
+            }
+            self.order.push(i);
+        }
+        self.side = self.order.len().saturating_sub(((h - 194.) / 94.) as usize);
+        self.loaded = false;
+        Ok(())
+    }
+
     pub fn pickable(&self) -> bool {
         matches!(
             self.edit,
@@ -108,7 +127,7 @@ impl Panel {
         if op == Field("folder_query") {
             self.query = t.to_owned();
             self.offset = 0;
-            self.invalidate();
+            self.loaded = false;
             return Ok(None);
         }
         if let Volume(n) = op {
@@ -124,6 +143,7 @@ impl Panel {
         };
         if matches!(k, "ipb_member_id" | "ipb_pass_hash" | "igneous") {
             self.pending_login.insert(k, t.into());
+            self.invalidate_home();
             return Ok(None);
         }
         if self.page == Advanced {
@@ -367,7 +387,10 @@ impl App {
                 p.change(page)
             }
             Step(d) => p.scroll(d * Panel::limit(v.h) as i32, v.w, v.h, &v.prefs),
-            Toggle("backup_full") => p.full_backup = !p.full_backup,
+            Toggle("backup_full") => {
+                p.full_backup = !p.full_backup;
+                p.invalidate_home();
+            }
             Toggle(k) => {
                 job = Some(Job::Set(
                     k,
@@ -493,6 +516,7 @@ impl App {
                 if !p.expanded.insert(k) {
                     p.expanded.remove(&k);
                 }
+                p.invalidate_home();
             }
             RemoveAuthor(i) => {
                 let name = p.lines(&v.prefs)[i].0.clone();
@@ -536,23 +560,7 @@ impl App {
                     p.cuts.insert(1, p.src().title.clone());
                     p.change(Cuts)
                 }
-                Merge => {
-                    if let Some(at) = p.order.iter().position(|k| *k == i) {
-                        p.order.remove(at);
-                    } else if !p.order.is_empty() && p.rows[i].label != p.src().label {
-                        return Err("请选择同一标签下的画廊".into());
-                    } else {
-                        if p.order.is_empty() && p.name.is_empty() {
-                            p.name = format!(
-                                "{} 合集",
-                                p.rows[i].title.chars().take(250).collect::<String>()
-                            )
-                        }
-                        p.order.push(i)
-                    }
-                    p.side = p.order.len().saturating_sub(((v.h - 194.) / 94.) as usize);
-                    p.invalidate()
-                }
+                Merge => p.toggle_source(i, v.h)?,
                 _ => {}
             },
             Locate(i) => {
@@ -566,12 +574,12 @@ impl App {
                     .side
                     .saturating_add_signed(d as isize)
                     .min(p.order.len().saturating_sub(((v.h - 194.) / 94.) as usize));
-                p.invalidate()
+                p.loaded = false
             }
             Move(i) => {
                 if i > 0 {
                     p.order.swap(i - 1, i);
-                    p.invalidate()
+                    p.loaded = false
                 }
             }
             Cut(n) => {
@@ -581,11 +589,11 @@ impl App {
             }
             Action(k) => match k {
                 "prev_parts" | "next_parts" => {
-                    if let Some(Job::Split(_, parts, false)) = &p.job {
+                    if let Some(count) = p.confirm_count() {
                         let capacity = Panel::confirm_capacity(v.h);
                         if k == "prev_parts" {
                             p.confirm_start = p.confirm_start.saturating_sub(capacity)
-                        } else if p.confirm_start + capacity < parts.len() {
+                        } else if p.confirm_start + capacity < count {
                             p.confirm_start += capacity;
                         }
                     }
@@ -594,7 +602,7 @@ impl App {
                     p.order.clear();
                     p.side = 0;
                     p.name.clear();
-                    p.invalidate()
+                    p.loaded = false
                 }
                 "labels" => {
                     p.menu = Some("folders");
@@ -623,6 +631,12 @@ impl App {
                     p.offset = p.cuts.len().saturating_sub(((v.h - 385.) / 46.) as usize);
                 }
                 "split" | "merge" => job = Some(Job::List(k == "merge")),
+                "merge_keep" => {
+                    job = Some(Job::Set(
+                        "merge_keep_sources",
+                        json!(!p.s.merge_keep_sources),
+                    ))
+                }
                 "keep" => {
                     p.keep = !p.keep;
                     std::fs::write(b.prefs.with_file_name("keep"), [p.keep as u8])
@@ -637,13 +651,12 @@ impl App {
                     if p.pending_login.is_empty() {
                         return Err("没有待保存的修改".into());
                     }
-                    job = Some(Job::Set(
-                        "login_patch",
-                        json!(std::mem::take(&mut p.pending_login)),
-                    ))
+                    let patch = std::mem::take(&mut p.pending_login);
+                    p.invalidate_home();
+                    job = Some(Job::Set("login_patch", json!(patch)))
                 }
                 "stats" => job = Some(Job::Index(k)),
-                "rebuild" => p.ask("扫描下载目录并重建索引？".into(), Job::Index(k)),
+                "rebuild" => job = Some(Job::Index(k)),
                 "clear" => p.ask("清空已下载画廊索引？不会删除文件".into(), Job::Index(k)),
                 "verify" => job = Some(Job::Verify),
                 "diag" => job = Some(Job::Diag),
@@ -679,10 +692,7 @@ impl App {
                     if p.selected.is_empty() {
                         return Err("没有选择可重命名的项目".into());
                     }
-                    p.ask(
-                        format!("重命名所选 {} 个文件夹？", p.selected.len()),
-                        Job::Rename(Some(p.selected.iter().copied().collect())),
-                    )
+                    job = Some(Job::Rename(Some(p.selected.iter().copied().collect())));
                 }
                 Grid => {
                     p.saved_cuts.clear();
@@ -696,13 +706,20 @@ impl App {
                     if p.name.trim().is_empty() {
                         return Err("请输入合并目录名".into());
                     }
-                    p.ask(
-                        format!("按当前顺序合并 {} 个画廊？原目录保留", p.order.len()),
-                        Job::Merge(
-                            p.order.iter().map(|&i| p.rows[i].clone()).collect(),
-                            p.name.clone(),
-                        ),
-                    )
+                    let delete = !p.s.merge_keep_sources;
+                    let merge = Job::Merge(
+                        p.order.iter().map(|&i| p.rows[i].clone()).collect(),
+                        p.name.clone(),
+                        delete,
+                    );
+                    if delete {
+                        p.ask(
+                            format!("合并校验通过后将永久删除以下 {} 个原文件夹", p.order.len()),
+                            merge,
+                        )
+                    } else {
+                        job = Some(merge)
+                    }
                 }
                 Cuts => {
                     if p.cuts.len() < 2 {
@@ -731,18 +748,19 @@ impl App {
                     {
                         return Err("请为每卷填写不同的文件夹名称".into());
                     }
-                    p.ask(
-                        format!(
-                            "在原合集同级目录生成 {} 卷，{}？",
-                            parts.len(),
-                            if p.keep {
-                                "保留原合集"
-                            } else {
-                                "校验后永久删除原合集"
-                            }
-                        ),
-                        Job::Split(p.src().clone(), parts, p.keep),
-                    )
+                    let split = Job::Split(p.src().clone(), parts, p.keep);
+                    if p.keep {
+                        job = Some(split)
+                    } else {
+                        p.ask(
+                            format!(
+                                "拆分校验通过后永久删除：{} / {}",
+                                p.src().label,
+                                p.src().folder
+                            ),
+                            split,
+                        )
+                    }
                 }
                 Advanced => {
                     p.advanced.validate()?;
